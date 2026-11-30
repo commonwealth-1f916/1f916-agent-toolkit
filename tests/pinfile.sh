@@ -233,6 +233,55 @@ run 64 "a flag that belongs to verify is refused by tag-verify" tag-verify --tag
 run 64 "no fingerprint is a usage error" verify --pin "$W/PIN" --sig "$W/good.sig" --key-json "$W/keys.json"
 run 64 "both key sources at once is a usage error" verify --pin "$W/PIN" --sig "$W/good.sig" --key-json "$W/keys.json" --pubkey "$W/trusted.pub" --fingerprint "$FP"
 
+# ---- the 2026-11-30 review
+# A missing key source is a usage error even when an input file is missing too:
+# it was reported as could-not-run (3), which reads as an outage.
+run 64 "no key source is a usage error even with the pin missing" verify --pin "$W/absent" --sig "$W/absent" --fingerprint "$FP"
+run 64 "no key source is a usage error for tag-verify too" tag-verify --tag-object "$W/absent" --fingerprint "$FP"
+run 64 "and for fingerprint" fingerprint
+
+# A key document nested past the parser's depth is could-not-run with a reason,
+# not a traceback and exit 1.
+python3 -c 'print("[" * 100000 + "]" * 100000)' > "$W/deep.json"
+run 3 "a key document nested too deeply is could-not-run" fingerprint --key-json "$W/deep.json"
+if grep -q 'nested too deeply' "$W/out" && ! grep -q 'Traceback' "$W/out"; then ok "  and says why, with no traceback"
+else notok "  and says why, with no traceback: $(head -c 200 "$W/out")"; fi
+
+# A key with no status is not taken to be active.
+python3 - "$W/keys.json" > "$W/keys-nostatus.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for k in d["keys"]:
+    del k["status"]
+print(json.dumps(d))
+PY
+differs "$W/keys.json" "$W/keys-nostatus.json" "the key document without a status"
+run 3 "a key with no status is not trusted as active" verify --pin "$W/PIN" --sig "$W/good.sig" --key-json "$W/keys-nostatus.json" --fingerprint "$FP"
+
+# The self-test's own signature, checked by OpenSSH rather than by the code
+# under test: the embedded SSHSIG verifies under ssh-keygen -Y verify, and the
+# fingerprint literal is what ssh-keygen -l prints for that key.
+python3 - "$PIN_TOOL" "$W" <<'PY'
+import importlib.machinery, importlib.util, base64, struct, sys
+l = importlib.machinery.SourceFileLoader("pin_under_test", sys.argv[1])
+s = importlib.util.spec_from_loader("pin_under_test", l); m = importlib.util.module_from_spec(s); l.exec_module(m)
+w = sys.argv[2]
+pub = bytes.fromhex(m._RFC8032[0][0])
+S = lambda b: struct.pack(">I", len(b)) + b
+line = "ssh-ed25519 " + base64.b64encode(S(b"ssh-ed25519") + S(pub)).decode()
+open(w + "/st.pub", "w").write(line + " st\n")
+open(w + "/st.allowed", "w").write("st " + line + "\n")
+open(w + "/st.pin", "wb").write(b"1f916-pin v1\nserial 1\ncommit " + b"0" * 40 + b"\ntag v1\nfile a " + b"0" * 64 + b"\n")
+open(w + "/st.sig", "wb").write(m._SELF_TEST_SIG)
+open(w + "/st.fp", "w").write(m._RFC8032_TEST1_FINGERPRINT + "\n")
+PY
+if ssh-keygen -Y verify -f "$W/st.allowed" -I st -n 1f916-pin -s "$W/st.sig" < "$W/st.pin" >/dev/null 2>&1
+then ok "the self-test's embedded signature verifies under ssh-keygen -Y verify"
+else notok "the self-test's embedded signature does not verify under ssh-keygen -Y verify"; fi
+if [ "$(ssh-keygen -l -E sha256 -f "$W/st.pub" | awk '{print $2}')" = "$(cat "$W/st.fp")" ]
+then ok "the self-test's fingerprint literal is what ssh-keygen -l prints"
+else notok "the self-test's fingerprint literal differs from ssh-keygen -l"; fi
+
 echo "1..$n"
 [ "$fails" -eq 0 ] || { echo "$fails of $n FAILED"; exit 1; }
 echo "all $n passed"

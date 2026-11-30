@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """1f916-pin -- verify a signed pin file before trusting what it names.
 
-The scheduled runs fetch four programs at a PINNED commit and compare each
-against a sha-256 before executing anything. Today the commit and the digests
-are copied into every prompt that fetches them, because a stored prompt is the
-one channel an unattended run cannot write. This program is the other half of
-a proposal to keep that value in ONE place instead: a file, `pin/PIN`, beside a
-detached SSH signature, `pin/PIN.sig`. A caller that holds only a key
-fingerprint (which changes on key rotation and nowhere else) can then check
-the file, and only after that believe the commit and the digests it names.
+The scheduled runs execute nothing from the toolkit until they have checked
+it. The commit and the sha-256 of every file a run takes from the toolkit --
+its programs, docs/MANIFEST, prompts/run-common.md and the colony scripts --
+live in ONE place, a file `pin/PIN` beside a detached SSH signature
+`pin/PIN.sig`, and this program checks that signature. A caller that holds
+only a key fingerprint (which changes on key rotation and nowhere else)
+checks the file first, and only after that believes the commit and the
+digests it names; with --dir it hashes the fetched files against them too.
+This program is the one thing the pin cannot cover, since it is what checks
+the pin: the routine prompts fetch it by a commit and a sha-256 of its own.
 
 The control is the KEY, not the file or where it is stored. Anyone who can
 write the file can replace it; only a holder of the signing key can make a
@@ -221,17 +223,26 @@ def _read_bytes(path, what):
 
 
 def keys_from_key_json(path):
-    """Every ACTIVE Ed25519 key in a registry key document, as raw bytes."""
+    """Every ACTIVE Ed25519 key in a registry key document, as raw bytes.
+
+    Active means a `status` of "active", said: a key with no status is not
+    taken to be active, so a document that marked a retired key some other
+    way cannot hand it back. The registry's documents carry one on every key.
+    """
     try:
         doc = json.loads(_read_bytes(path, "key document").decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise CouldNotRun("key document is not JSON: %s" % path)
+    except RecursionError:
+        # Nested past the parser's depth: not a key document, and not a reason
+        # to die with a traceback outside the 0/2/3/64 contract.
+        raise CouldNotRun("key document is nested too deeply to read: %s" % path)
     entries = doc.get("keys") if isinstance(doc, dict) and "keys" in doc else [doc]
     out = []
     for k in entries if isinstance(entries, list) else []:
         if not isinstance(k, dict):
             continue
-        if k.get("crv") != "Ed25519" or k.get("status", "active") != "active":
+        if k.get("crv") != "Ed25519" or k.get("status") != "active":
             continue
         x = k.get("x")
         if not isinstance(x, str):
@@ -243,7 +254,7 @@ def keys_from_key_json(path):
         if len(raw) == 32:
             out.append(raw)
     if not out:
-        raise CouldNotRun("key document holds no active Ed25519 key: %s" % path)
+        raise CouldNotRun("key document holds no Ed25519 key with status \"active\": %s" % path)
     return out
 
 
@@ -364,8 +375,7 @@ def _sha256_file(path):
 # --------------------------------------------------------------------------
 
 def trusted_keys(args):
-    if bool(args.get("key_json")) == bool(args.get("pubkey")):
-        raise Usage("give exactly one of --key-json or --pubkey")
+    # `_parse` has already refused anything but exactly one key source.
     if args.get("key_json"):
         return keys_from_key_json(args["key_json"])
     return keys_from_pubkey(args["pubkey"])
@@ -527,6 +537,25 @@ _RFC8032 = [
      "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"),
 ]
 
+# The SHA256 fingerprint of the RFC 8032 TEST 1 public key as OpenSSH prints
+# it, a literal: the fingerprint is what decides which key is trusted, so the
+# self-test holds it to a value rather than to a prefix.
+_RFC8032_TEST1_FINGERPRINT = "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8"
+
+# An SSHSIG in namespace 1f916-pin over the self-test's well-formed pin below,
+# made with the RFC 8032 TEST 1 key (whose seed the RFC publishes, so it holds
+# nothing secret), the way `ssh-keygen -Y sign -n 1f916-pin` frames it, and
+# accepted by OpenSSH 9.6's `ssh-keygen -Y verify` (2026-11-30), which printed
+# the fingerprint above for the key. It exercises the signature-file parser and
+# the signed-data framing, which the RFC vectors alone never reach.
+_SELF_TEST_SIG = (
+    b"-----BEGIN SSH SIGNATURE-----\n"
+    b"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg11qYAYKxCrfVS/7TyWQHOg7hcv\n"
+    b"PapiMlrwIaaPcHURoAAAAJMWY5MTYtcGluAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1l\n"
+    b"ZDI1NTE5AAAAQJWThhIrKr9/PX1f4/JE9ujdDtHp/v5Z9v2Gae+RaXzgyQbJJ1bVYus6ID\n"
+    b"aKT9N3JBsjJFicg4G3BpZJuFOoaQw=\n"
+    b"-----END SSH SIGNATURE-----\n")
+
 
 def self_test():
     checks = []
@@ -550,8 +579,25 @@ def self_test():
     high_s = sig1[:32] + (int.from_bytes(sig1[32:], "little") + _L).to_bytes(32, "little")
     check("a non-canonical s (s + L) is rejected", not ed25519_verify(pk1, b"", high_s))
     check("a known key's fingerprint is reproduced",
-          fingerprint(bytes.fromhex(_RFC8032[0][0])).startswith("SHA256:"))
+          fingerprint(bytes.fromhex(_RFC8032[0][0])) == _RFC8032_TEST1_FINGERPRINT)
     good = b"1f916-pin v1\nserial 1\ncommit " + b"0" * 40 + b"\ntag v1\nfile a " + b"0" * 64 + b"\n"
+
+    def sshsig_verifies(armored, message):
+        try:
+            s = parse_sshsig(armored)
+        except Refused:
+            return False
+        return (s["pub"] == pk1 and s["namespace"] == NAMESPACE
+                and s["hash_alg"] in (b"sha512", b"sha256")
+                and ed25519_verify(s["pub"], signed_data(s["namespace"], s["reserved"],
+                                                         s["hash_alg"], message), s["sig"]))
+    check("an SSHSIG over a pin parses and verifies", sshsig_verifies(_SELF_TEST_SIG, good))
+    check("the same SSHSIG over a changed pin is rejected",
+          not sshsig_verifies(_SELF_TEST_SIG, good.replace(b"serial 1", b"serial 2")))
+    mangled = _SELF_TEST_SIG.replace(b"\naKT9", b"\naKT8")
+    check("the mangled signature file differs", mangled != _SELF_TEST_SIG)
+    check("a signature file with one changed character is rejected",
+          not sshsig_verifies(mangled, good))
     try:
         parse_pin(good)
         check("a well-formed pin parses", True)
@@ -621,6 +667,12 @@ def _parse(argv):
             raise Usage("--expect-object takes a full lowercase hex object id")
     elif cmd == "self-test" and args:
         raise Usage("self-test takes no flags")
+    # Checked here, with every other usage rule, so a command missing its key
+    # source is a usage error (64) even when an input file is missing too --
+    # never a could-not-run that reads as an outage.
+    if cmd in ("verify", "tag-verify", "fingerprint") and \
+            ("key_json" in args) == ("pubkey" in args):
+        raise Usage("give exactly one of --key-json or --pubkey")
     return cmd, args
 
 
@@ -650,6 +702,14 @@ def main(argv):
         return 2
     except CouldNotRun as exc:
         print(json.dumps({"verdict": "COULD_NOT_RUN", "reasons": [str(exc)]},
+                         sort_keys=True))
+        return 3
+    except Exception as exc:
+        # Anything unforeseen decided nothing: said as could-not-run, with a
+        # reason a run can record, never a traceback and an exit code the
+        # contract lacks.
+        print(json.dumps({"verdict": "COULD_NOT_RUN",
+                          "reasons": ["unexpected error: %s: %s" % (type(exc).__name__, exc)]},
                          sort_keys=True))
         return 3
 
