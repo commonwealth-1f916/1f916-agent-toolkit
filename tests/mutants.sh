@@ -86,7 +86,13 @@ mutant 'body JSON validation removed'        's|^     jq -e \. "\$3" >/dev/null 
 mutant 'digest-tool check removed'           's|^\[ -n "\$SHA256" \].*$||'
 mutant 'scheme pinning removed'              "s|--proto '=https' ||g"
 mutant 'handle encoding removed'             's|citizen=\$handle_enc|citizen=$HANDLE|'
-mutant 'response scan removed'               's|^if \[ -s "\$tmp" \] && SECRET=.*$|if false; then|'
+mutant 'response scan removed'               's|^  0) withhold "it contained|  0) : "it contained|'
+mutant 'a failed scan reads as clean'        's|^  \*) withhold "the credential scan could not run|  *) : "the credential scan could not run|'
+mutant 'curl reads ~/.curlrc'                's|curl -q -g|curl -g|g'
+mutant 'curl globs URLs'                     's| -g -s| -s|g'
+mutant 'node holds the bearer'               "s|BEARER='' HANDLE='' CITIZEN='' node|node|"
+mutant 'a body-file directory is accepted'   's|^    \[ -f "\$BODY_FILE" \] .. fail3 "body file exists and is not a regular file.*$|    :|'
+mutant 'a post body may be read from stdin'  's|^       -\*) fail3 "body file path may not begin with a dash: \$3.*$|       -*) ;;|'
 mutant 'empty-status check removed'          's|^\[ -n "\$status" \] .. fail4 .*$||'
 mutant 'bearer put back on curl argv'      's|-K - |-K - -H "Authorization: Bearer $BEARER" |g'
 
