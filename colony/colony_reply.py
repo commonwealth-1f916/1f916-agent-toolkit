@@ -49,10 +49,12 @@ write carries a fixed idempotency key, and each reply or comment is read back
 and compared field for field.
 
 Prints one JSON line per draft and a last summary line. Exit 0 when every
-draft was written or deliberately skipped, 1 when a write failed or a read-back
-differed, 3 when the precheck or a read could not run or found an unrecorded
-item (nothing was written), 2 on bad arguments. The key comes from the
-environment only and is never printed.
+draft was written or deliberately skipped; 1 when a write failed, a read-back
+differed, or a thread could not be read for one draft (its line says COULD NOT
+READ, and drafts before or after it may have been written); 3 when the
+precheck could not run or found an unrecorded or missing item (nothing was
+written); 2 on bad arguments. The key comes from the environment only and is
+never printed, not even inside an error's text.
 """
 import argparse
 import hashlib
@@ -69,7 +71,8 @@ MAX_REPLIES = 5
 MAX_UPVOTES = 10
 MAX_NEW_THREAD_COMMENTS = 2
 MAX_BODY = 4000
-MENTION = re.compile(r"@commonwealth\b", re.I)
+# The handle and not a longer one: `@commonwealth-x` is someone else.
+MENTION = re.compile(r"@commonwealth(?![\w-])", re.I)
 
 
 def items_of(r, *keys):
@@ -82,8 +85,25 @@ def items_of(r, *keys):
 
 
 def is_ours(x):
-    a = x.get("author") or {}
-    return a.get("id") == ME or a.get("username") == HANDLE
+    """Whether an item is the account's own, in every shape the API serves an
+    author: a nested {"id", "username"} object, the flat author_id and
+    author_username fields colony-sdk's own Comment model falls back to, or a
+    bare username. Missing one shape would let a run upvote its own comment or
+    open a "new" thread it is already in."""
+    if not isinstance(x, dict):
+        return False
+    a = x.get("author")
+    if isinstance(a, dict):
+        if a.get("id") == ME or a.get("username") == HANDLE:
+            return True
+    elif isinstance(a, str) and a == HANDLE:
+        return True
+    return x.get("author_id") == ME or x.get("author_username") == HANDLE
+
+
+def scrub(text, key):
+    """An error's text with the key cut out, should the SDK ever carry it."""
+    return text.replace(key, "[key]") if key else text
 
 
 def out(obj):
@@ -321,27 +341,44 @@ def main():
         reverse = "ok: %d ledger items all served" % len(expected)
 
     threads, posts = {}, {}
+    voted = set()
     written, skipped, failed = 0, 0, 0
     for d in replies + comments + upvotes:
         pid = d.get("post_id")
         try:
             if pid not in threads:
-                threads[pid] = c.get_all_comments(pid)
+                # Only dict items are comments; an envelope is unwrapped the
+                # way the inbox script unwraps it.
+                threads[pid] = [x for x in items_of(c.get_all_comments(pid), "comments")
+                                if isinstance(x, dict)]
                 p = c.get_post(pid)
-                posts[pid] = p.get("post", p)
+                p = p.get("post", p) if isinstance(p, dict) else p
+                if not isinstance(p, dict):
+                    raise TypeError("the post is not an object")
+                posts[pid] = p
         except Exception as e:
+            threads.pop(pid, None)
             out({"kind": d.get("kind"), "post_id": pid, "status": "COULD NOT READ", "error": type(e).__name__})
             failed += 1
             continue
         thread, post = threads[pid], posts[pid]
-        if d["kind"] == "reply":
-            d["_post_is_ours"] = is_ours(post)
-            why = check_reply(d, thread)
+        # A thread of a shape the rules cannot read is a SKIP with its reason,
+        # never a crash that ends the run with writes made and no summary.
+        try:
+            if d["kind"] == "reply":
+                d["_post_is_ours"] = is_ours(post)
+                why = check_reply(d, thread)
+            elif d["kind"] == "comment":
+                why = check_comment(d, thread, post)
+            else:
+                why = check_upvote(d, thread, post)
+                target = ("comment", d.get("comment_id")) if d.get("comment_id") else ("post", pid)
+                if not why and target in voted:
+                    why = "already upvoted in this run"
+        except Exception as e:
+            why = "the thread could not be checked: %s" % type(e).__name__
+        finally:
             d.pop("_post_is_ours", None)
-        elif d["kind"] == "comment":
-            why = check_comment(d, thread, post)
-        else:
-            why = check_upvote(d, thread, post)
         k = key_for(d)
         if why:
             out({"kind": d["kind"], "post_id": pid, "target": d.get("parent_id") or d.get("comment_id"),
@@ -369,17 +406,22 @@ def main():
                 failed += not ok
                 # Ours now: a second draft under the same parent, or a second new-thread
                 # comment on this post, is skipped; a reply in this thread is now allowed.
-                threads[pid] = threads[pid] + [dict(back, author={"id": ME, "username": HANDLE})]
+                # The parent and post come from what was sent, not only the read-back,
+                # so a read-back that failed still blocks a second reply there.
+                threads[pid] = threads[pid] + [dict(back, id=cid or back.get("id"), post_id=pid,
+                                                    parent_id=parent,
+                                                    author={"id": ME, "username": HANDLE})]
             else:
                 if d.get("comment_id"):
                     c.vote_comment(d["comment_id"], 1, idempotency_key=k)
                 else:
                     c.vote_post(pid, 1, idempotency_key=k)
+                voted.add(target)
                 out({"kind": "upvote", "post_id": pid, "comment_id": d.get("comment_id"), "status": "OK"})
                 written += 1
         except Exception as e:
             out({"kind": d["kind"], "post_id": pid, "status": "FAIL", "error": type(e).__name__,
-                 "detail": str(e)[:200]})
+                 "detail": scrub(str(e), key)[:200]})
             failed += 1
     out({"summary": {"status": "ok" if not failed else "partial", "dry_run": a.dry_run,
                      "replies": len(replies), "comments": len(comments), "upvotes": len(upvotes),
