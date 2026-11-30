@@ -372,7 +372,7 @@ if [ -n "${sig:-}" ]; then
   else nok "31. ack with RUN_BODY_DIR set (exit 0)" "expected exit 0, got $got: $(tr '\n' ' ' < "$ERR" | cut -c1-160)"; fi
   if [ -f "$RBD2/ack-re-read.json" ] && cmp -s "$WORK/me-ok2.json" "$RBD2/ack-re-read.json"
   then ok "31. and the re-read's body is written beside the ack's"
-  else nok "31. and the re-read's body is written beside the ack's" "$(ls "$RBD2" | tr '\n' ' ')"; fi
+  else nok "31. and the re-read's body is written beside the ack's" "$(find "$RBD2" -name '*.json' -exec basename {} \; | tr '\n' ' ')"; fi
   unset STUB_BODY
 fi
 
