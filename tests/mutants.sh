@@ -117,7 +117,11 @@ mutant 'seal signs the continuity-core preimage' 's|sign_preimage "1f916.seal.v1
 mutant 'header check removed'              's|^\[ "\$first" = "1f916 continuity core v1" \] .*$||'                 run
 mutant 'unexpected lines accepted'         's|^    \*) fail3 "gate file has an unexpected line.*$|    *) ;;|'       run
 mutant 'a failed step no longer stops'     's|^    exit "\$rc"$|    :|'                                            run
-mutant 'secret line no longer loaded'      's|^    secret=\*)       BEARER=\${line#secret=} ;;$|    secret=*) ;;|' run
+mutant 'secret line no longer loaded'      's|^    4:secret=\*)       BEARER=\${line#secret=} ;;$|    4:secret=*) ;;|' run
+mutant 'a CR in the gate file is loaded'    's|^    \*"\$cr"\*) fail3 .*$|    x"$cr"x) ;;|'                                    run
+mutant 'fields load in any order'          's|^  case "\$nlines:\$line" in$|  case "$line" in|; s|^    "1:1f916 continuity core v1")|    "1f916 continuity core v1")|; s|^    [2-5]:\([a-z0-9_]*\)=\*)|    \1=*)|' run
+mutant 'an ack may ride beside other steps' 's|^    if \[ "\$count" -gt 1 \] && jq -e .any(.\[\]; .path == "/api/me/ack").*$|    if false; then|' run
+mutant 'credentials exported to every child' 's|^# process.s -- not jq.s over a board-served body, not mktemp.s, not tr.s\.$|export HANDLE CITIZEN BEARER ED25519_PRIV|' run
 mutant 'seal verb skips the gate'           's|^    step "seal \$3" seal "\$3" "\$4"$|    printf "== seal %s\\n" "$3"|' run
 mutant 'empty manifest reported done'       's|^      .. fail3 "manifest is not a non-empty JSON array: \$manifest"$|      \|\| true|' run
 

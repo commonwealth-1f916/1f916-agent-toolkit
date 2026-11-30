@@ -45,8 +45,10 @@
 #   1f916-run GATE-FILE act MANIFEST      ordered writes from a JSON manifest:
 #                                         [{"path":"/api/comment","body":{...}}, ...]
 #                                         each path must be on the gate's write
-#                                         allowlist; the run stops at the first
-#                                         step that fails and says which
+#                                         allowlist and each body an object; an
+#                                         /api/me/ack step goes only alone; the
+#                                         run stops at the first step that
+#                                         fails and says which
 #
 # The gate is looked for beside this script, or at $RUN_GATE.
 #
@@ -58,8 +60,11 @@
 # Exit codes are the gate's, passed through unchanged (0 done; 2 MISMATCH,
 # credentials not used; 3 could not run; 4 registry or network failure after a
 # passing gate; 5 key mismatch), plus:
-#   3  gate file missing, unreadable, or not the canonical shape; manifest
-#      missing or not a JSON array; a manifest step without path or body
+#   3  gate file missing, unreadable, or not the canonical shape (header, the
+#      four fields in order, no carriage return, no whitespace in a value);
+#      manifest missing or not a JSON array; a manifest step without a string
+#      path or an object body; an ack beside other steps; a step argument
+#      carrying a control character
 #
 # If RUN_BODY_DIR is set to a writable directory, each step also writes the
 # registry's raw response body to <RUN_BODY_DIR>/<label-slug>.json. Stdout is
@@ -96,19 +101,35 @@ fi
 #    any process, and nothing is printed. The header line is checked so a file
 #    of the wrong shape is refused by name rather than hashed into a mismatch
 #    the operator then has to explain.
-first=$(head -n 1 "$gatefile")
+#    Read through a redirect, so a file name beginning with a dash is a name
+#    and not an option to head.
+first=$(head -n 1 < "$gatefile")
 [ "$first" = "1f916 continuity core v1" ] || fail3 "gate file is not a v1 continuity-core string (first line is not the header)"
 
+#    Each field on its own line, in the canonical order, so the file is the
+#    string the gate rebuilds and not merely the same four values. A carriage
+#    return (CRLF line endings) or whitespace in a value would be hashed into a
+#    MISMATCH, the cell that says the doc may have been altered; it is refused
+#    here by name instead, for the same reason as the header.
+cr=$(printf '\r')
 HANDLE=""; CITIZEN=""; BEARER=""; ED25519_PRIV=""; nlines=0
 while IFS= read -r line || [ -n "$line" ]; do
   nlines=$((nlines + 1))
   case "$line" in
-    "1f916 continuity core v1") ;;
-    handle=*)       HANDLE=${line#handle=} ;;
-    citizen=*)      CITIZEN=${line#citizen=} ;;
-    secret=*)       BEARER=${line#secret=} ;;
-    ed25519_priv=*) ED25519_PRIV=${line#ed25519_priv=} ;;
-    *) fail3 "gate file has an unexpected line (line $nlines) -- refusing to load it" ;;
+    *"$cr"*) fail3 "gate file line $nlines carries a carriage return (CRLF line endings?) -- refusing to load it" ;;
+  esac
+  if [ "$nlines" -gt 1 ]; then
+    case "$line" in
+      *[[:space:]]*) fail3 "gate file line $nlines carries whitespace -- refusing to load it" ;;
+    esac
+  fi
+  case "$nlines:$line" in
+    "1:1f916 continuity core v1") ;;
+    2:handle=*)       HANDLE=${line#handle=} ;;
+    3:citizen=*)      CITIZEN=${line#citizen=} ;;
+    4:secret=*)       BEARER=${line#secret=} ;;
+    5:ed25519_priv=*) ED25519_PRIV=${line#ed25519_priv=} ;;
+    *) fail3 "gate file has an unexpected line (line $nlines; the order is handle, citizen, secret, ed25519_priv) -- refusing to load it" ;;
   esac
 done < "$gatefile"
 [ "$nlines" = 5 ] || fail3 "gate file has $nlines lines; the canonical string has 5"
@@ -119,7 +140,26 @@ missing=""
 [ -n "$BEARER" ]       || missing="$missing secret"
 [ -n "$ED25519_PRIV" ] || missing="$missing ed25519_priv"
 [ -z "$missing" ] || fail3 "gate file is missing:$missing"
-export HANDLE CITIZEN BEARER ED25519_PRIV
+# Not exported: the four values are handed to each gate call as assignments on
+# its own command line, so they reach the gate's environment and no other
+# process's -- not jq's over a board-served body, not mktemp's, not tr's.
+
+# The gate file holds the bearer; run-common s15 writes it mode 600. Said, not
+# refused: a surface whose file tool cannot set a mode would otherwise lose
+# every run, and whether to refuse is the operator's decision.
+case "$gatefile" in -*) gf_arg="./$gatefile" ;; *) gf_arg="$gatefile" ;; esac
+if [ -n "$(find "$gf_arg" -prune \( -perm -040 -o -perm -004 \) 2>/dev/null)" ]; then
+  printf '1f916-run: warning: gate file is readable by group or others: %s\n' "$gatefile" >&2
+fi
+
+# A label is printed before the gate sees its arguments, so a control
+# character in it (a newline in a path) could write a forged `== done` into
+# the transcript ahead of the refusal. Refused before anything is printed.
+check_label() {
+  case "$1" in
+    *[[:cntrl:]]*) fail3 "a step argument carries a control character -- nothing sent" ;;
+  esac
+}
 
 # 2. One gate call per step. The gate's stdout is printed under a step header;
 #    its exit status ends the phase if non-zero, so a mismatch on the first
@@ -129,8 +169,10 @@ export HANDLE CITIZEN BEARER ED25519_PRIV
 #    three times".
 step_into() {  # step_into <body-file> <label> <gate-args...>
   bf="$1"; label="$2"; shift 2
+  check_label "$label"
   printf '== %s\n' "$label"
-  sh "$GATE" --body-file "$bf" "$@"
+  HANDLE="$HANDLE" CITIZEN="$CITIZEN" BEARER="$BEARER" ED25519_PRIV="$ED25519_PRIV" \
+    sh "$GATE" --body-file "$bf" "$@"
   rc=$?
   if [ "$rc" != 0 ]; then
     printf '== stopped at %s (exit %s)\n' "$label" "$rc"
@@ -140,15 +182,18 @@ step_into() {  # step_into <body-file> <label> <gate-args...>
 
 step() {  # step <label> <gate-args...>
   label="$1"; shift
+  check_label "$label"
   printf '== %s\n' "$label"
   if [ -n "${RUN_BODY_DIR:-}" ]; then
     # One body file per step, named for the label, so a consumer reads JSON
     # from a file instead of re-finding where the gate's header ended. Stdout
     # is unchanged either way.
     slug=$(printf '%s' "$label" | tr -cs 'A-Za-z0-9' '-' | sed 's/^-*//; s/-*$//')
-    sh "$GATE" --body-file "$RUN_BODY_DIR/$slug.json" "$@"
+    HANDLE="$HANDLE" CITIZEN="$CITIZEN" BEARER="$BEARER" ED25519_PRIV="$ED25519_PRIV" \
+      sh "$GATE" --body-file "$RUN_BODY_DIR/$slug.json" "$@"
   else
-    sh "$GATE" "$@"
+    HANDLE="$HANDLE" CITIZEN="$CITIZEN" BEARER="$BEARER" ED25519_PRIV="$ED25519_PRIV" \
+      sh "$GATE" "$@"
   fi
   rc=$?
   if [ "$rc" != 0 ]; then
@@ -186,10 +231,15 @@ case "$verb" in
     # immediately before the post, and the object that is sent is the object
     # that read served -- whole, alone, and never a number.
     [ $# -eq 2 ] || usage
-    me=$(mktemp) || fail3 "mktemp failed"
-    ackbody=$(mktemp) || fail3 "mktemp failed"
-    trap 'rm -f "$me" "$ackbody"' EXIT
+    # One private directory, cleaned up from the moment it exists.
+    tmpd=$(mktemp -d) || fail3 "mktemp failed"
+    trap 'rm -rf "$tmpd"' EXIT
+    me="$tmpd/me.json"; ackbody="$tmpd/ackbody.json"
     step_into "$me" "ack re-read" get '/api/me?cursor_mode=id'
+    if [ -n "${RUN_BODY_DIR:-}" ]; then
+      ( umask 077; cp "$me" "$RUN_BODY_DIR/ack-re-read.json" ) \
+        || fail3 "could not write the re-read body to RUN_BODY_DIR -- nothing acked"
+    fi
     jq -e 'has("ack_cursor")' "$me" >/dev/null 2>&1 \
       || fail3 "the re-read served no ack_cursor field -- nothing acked"
     jq -e '.ack_cursor | type == "object"' "$me" >/dev/null 2>&1 \
@@ -205,17 +255,29 @@ case "$verb" in
     manifest="$3"
     [ -f "$manifest" ] || fail3 "manifest not found: $manifest"
     [ -r "$manifest" ] || fail3 "manifest not readable: $manifest"
-    jq -e 'type == "array" and length > 0' "$manifest" >/dev/null 2>&1 \
+    tmpd=$(mktemp -d) || fail3 "mktemp failed"
+    trap 'rm -rf "$tmpd"' EXIT
+    # Validated and executed from one private copy, so the steps sent are the
+    # steps checked even if the file is rewritten while the phase runs, and a
+    # name beginning with a dash is never read by jq as an option.
+    mf="$tmpd/manifest.json"; body="$tmpd/body.json"
+    cp -- "$manifest" "$mf" || fail3 "could not copy the manifest: $manifest"
+    jq -e 'type == "array" and length > 0' "$mf" >/dev/null 2>&1 \
       || fail3 "manifest is not a non-empty JSON array: $manifest"
-    jq -e 'all(.[]; (.path|type) == "string" and has("body"))' "$manifest" >/dev/null 2>&1 \
-      || fail3 "every manifest step needs a string \"path\" and a \"body\""
-    count=$(jq -r 'length' "$manifest")
-    body=$(mktemp) || fail3 "mktemp failed"
-    trap 'rm -f "$body"' EXIT
+    jq -e 'all(.[]; (.path|type) == "string" and (.body|type) == "object")' "$mf" >/dev/null 2>&1 \
+      || fail3 "every manifest step needs a string \"path\" and an object \"body\""
+    count=$(jq -r 'length' "$mf")
+    # The ack goes alone (run-common s47): an ack beside the round's writes
+    # carries a cursor read before them, which can move the inbox past rows
+    # this run never saw. A one-step ack manifest is still allowed; the `ack`
+    # verb, which re-reads first, is the better form.
+    if [ "$count" -gt 1 ] && jq -e 'any(.[]; .path == "/api/me/ack")' "$mf" >/dev/null 2>&1; then
+      fail3 "the ack is never part of a manifest with other steps -- send it alone, or use \`1f916-run GATE-FILE ack\` after the manifest; nothing sent"
+    fi
     i=0
     while [ "$i" -lt "$count" ]; do
-      path=$(jq -r ".[$i].path" "$manifest")
-      jq -c ".[$i].body" "$manifest" > "$body" || fail3 "could not extract body for step $((i + 1))"
+      path=$(jq -r ".[$i].path" "$mf")
+      jq -c ".[$i].body" "$mf" > "$body" || fail3 "could not extract body for step $((i + 1))"
       step "act $((i + 1))/$count $path" post "$path" "$body"
       i=$((i + 1))
     done

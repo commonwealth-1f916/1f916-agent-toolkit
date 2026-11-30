@@ -292,8 +292,8 @@ out of the gate file into the environment of a child `1f916-gate` — in the
 shell, from a file, never on any argument list, never printed — and runs a
 whole phase in one process: the read phase of a wake (seal-check, pulse, inbox
 in id mode, stopping at the first failure), or an ordered list of writes from
-a JSON manifest, each one through the gate's write allowlist. The gate is
-unchanged and still does everything it did: rebuilds the string, compares it
+a JSON manifest, each one through the gate's write allowlist, with an ack only
+ever sent alone. The gate is unchanged and still does everything it did: rebuilds the string, compares it
 with the registry's sealed hash, refuses on mismatch before any authenticated
 call, signs the seal-check afresh, and scans every response for the credential
 before printing it. The file is refused by name if it is not the canonical
