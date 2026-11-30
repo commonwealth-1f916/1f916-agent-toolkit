@@ -241,11 +241,29 @@ run 64 "no key source is a usage error for tag-verify too" tag-verify --tag-obje
 run 64 "and for fingerprint" fingerprint
 
 # A key document nested past the parser's depth is could-not-run with a reason,
-# not a traceback and exit 1.
+# not a traceback and exit 1. Whether a given depth reaches the parser's limit
+# depends on the Python build (it did on 3.13 here, not on 3.14 in CI), so the end to
+# end case asserts only the contract, and the RecursionError path itself is
+# driven directly.
 python3 -c 'print("[" * 100000 + "]" * 100000)' > "$W/deep.json"
-run 3 "a key document nested too deeply is could-not-run" fingerprint --key-json "$W/deep.json"
-if grep -q 'nested too deeply' "$W/out" && ! grep -q 'Traceback' "$W/out"; then ok "  and says why, with no traceback"
-else notok "  and says why, with no traceback: $(head -c 200 "$W/out")"; fi
+run 3 "a key document nested very deeply is could-not-run" fingerprint --key-json "$W/deep.json"
+if grep -q '"COULD_NOT_RUN"' "$W/out" && ! grep -q 'Traceback' "$W/out"; then ok "  with a reason and no traceback"
+else notok "  with a reason and no traceback: $(head -c 200 "$W/out")"; fi
+if python3 - "$PIN_TOOL" "$W/keys.json" > "$W/out" 2>&1 <<'PY'
+import importlib.machinery, importlib.util, sys
+l = importlib.machinery.SourceFileLoader("pin_under_test", sys.argv[1])
+s = importlib.util.spec_from_loader("pin_under_test", l); m = importlib.util.module_from_spec(s); l.exec_module(m)
+def deep(_):
+    raise RecursionError("maximum recursion depth exceeded")
+m.json.loads = deep
+try:
+    m.keys_from_key_json(sys.argv[2])
+except m.CouldNotRun as exc:
+    sys.exit(0 if "nested too deeply" in str(exc) else 1)
+sys.exit(1)
+PY
+then ok "a parser that runs out of depth is could-not-run, named as nesting"
+else notok "a parser that runs out of depth is could-not-run, named as nesting: $(head -c 300 "$W/out")"; fi
 
 # A key with no status is not taken to be active.
 python3 - "$W/keys.json" > "$W/keys-nostatus.json" <<'PY'
