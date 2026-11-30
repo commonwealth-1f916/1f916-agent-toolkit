@@ -417,8 +417,10 @@ refuses every other path by name before any request. A vote goes only through
 body itself and sends one request; `post` and a manifest refuse `/api/vote`. It
 checks a whole manifest before sending its first step, keeps the ack out of
 manifests, keeps reads under `/api/` on the fixed
-registry host, and starts every curl with `-q`, so no `~/.curlrc` can add a
-header or a proxy.
+registry host and off the routes the prompts never touch, and starts every
+curl with `-q -g`, so no `~/.curlrc` can add a header or a proxy and no path is
+globbed into many requests. A response carrying a string of the bearer's shape
+is withheld, not printed.
 
 It is a convention and not a wall. A session that can run `curl` itself is
 stopped only by its prompt, which forbids any registry write except through

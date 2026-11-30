@@ -215,5 +215,88 @@ PATH="$BIN:$PATH" STUB_LOG="$LOG" PROXY_BODY_DIR="$WORK/absent" sh "$PROXY" get 
 rc=$?
 if [ "$rc" = 3 ] && [ ! -s "$LOG" ]; then ok "a missing PROXY_BODY_DIR fails before any call"; else nok "a missing PROXY_BODY_DIR fails before any call"; fi
 
+# --- 8. the 2026-11-30 review ------------------------------------------------
+# Each of these went through before: a globbed or encoded read path, a read of
+# a route the prompts forbid, a response echoing the credential's shape, a
+# seal of another label re-sent as continuity-core, a body copy that turned a
+# sent write into exit 4.
+run 0 "get with brackets is one request for that path" get '/api/search?q=[x]'
+calls "  one call" 1
+call_has 1 "<https://1f916.ai/api/search?q=[x]>" "  the path reached curl as written"
+if grep '^CALL' "$LOG" | grep -qv '^CALL <-q> <-g>'; then nok "  and every call starts -q -g, so curl globs nothing" "$(head -1 "$LOG")"
+else ok "  and every call starts -q -g, so curl globs nothing"; fi
+
+for never in /api/keys /api/keys/commonwealth /API/Keys/x /api/rotate /api/mandates /api/doorbell /api/doorbells/1 /api/withdraw/1 /api/tag /api/me/cadence /api/attestations '/api/keys?x=1'; do
+  run 3 "read refused, a NEVER route: $never" get "$never"
+  no_calls "  before any network call"
+done
+for fine in /api/keysmith /api/tags /api/attest; do
+  run 0 "read allowed, not a NEVER route: $fine" get "$fine"
+done
+for enc in '/api/%2e%2e/rotate' '/api/%6Beys/x' '/api/post%2F1'; do
+  run 3 "read refused, a percent-encoding in the path: $enc" get "$enc"
+  no_calls "  before any network call"
+done
+run 0 "a percent-encoding in the query is still a read" get '/api/post/1?since=a%3A1'
+run 3 "read refused: a control character" get "$(printf '/api/pulse\033[2J')"
+no_calls "  before any network call"
+
+# Built here, not written out: tests/hygiene.sh refuses a bearer-shaped
+# literal anywhere in the tree, a dummy included.
+LEAK="1f916_sk_$(printf '0123456789abcdef%.0s' 1 2)"
+printf '{"ok":true,"echo":"%s"}' "$LEAK" > "$WORK/leaky.json"
+STUB_BODY="$WORK/leaky.json"; export STUB_BODY
+mkdir -p "$WORK/leakdir"
+: > "$LOG"
+PATH="$BIN:$PATH" STUB_LOG="$LOG" PROXY_BODY_DIR="$WORK/leakdir" sh "$PROXY" post /api/comment "$COMMENT" > "$OUT" 2> "$ERR"
+rc=$?
+if [ "$rc" = 4 ]; then ok "a response carrying the bearer's shape is withheld (exit 4)"; else nok "a response carrying the bearer's shape is withheld (exit 4)" "exit $rc"; fi
+if grep -qF "$LEAK" "$OUT" "$ERR"; then nok "  and is not printed" "it was printed"; else ok "  and is not printed"; fi
+if [ -e "$WORK/leakdir/1.json" ]; then nok "  and is not kept" "a body copy holds it"; else ok "  and is not kept"; fi
+saw "response withheld" "  and says why"
+run 4 "an ack re-read carrying the bearer's shape is withheld" ack
+calls "  acks nothing: the re-read only" 1
+printf '' > "$WORK/empty.json"; STUB_BODY="$WORK/empty.json"
+run 0 "an empty response body is a clean one" get /api/pulse
+unset STUB_BODY
+
+printf '{"latest":{"hash":"%s","signature":"%s","label":"homepage"}}' "$H" "$S" > "$WORK/seals-other.json"
+STUB_SEALS="$WORK/seals-other.json"; export STUB_SEALS
+run 3 "seal-check refuses a served seal of another label" seal-check testcitizen
+calls "  after the public read only" 1
+saw "labelled homepage" "  and names the label"
+unset STUB_SEALS
+
+run 3 "a body path of - is refused" post /api/comment -
+no_calls "  before any network call"
+cp "$WORK/m-good.json" "$WORK/-m.json"
+: > "$LOG"
+( cd "$WORK" && PATH="$BIN:$PATH" STUB_LOG="$LOG" sh "$PROXY" act -m.json ) > "$OUT" 2> "$ERR"
+rc=$?
+if [ "$rc" = 0 ]; then ok "a manifest named with a leading dash is read as a file"; else nok "a manifest named with a leading dash is read as a file" "exit $rc: $(cut -c1-120 "$ERR")"; fi
+
+STUB_NET_FAIL=1; export STUB_NET_FAIL
+run 4 "a curl failure" post /api/comment "$COMMENT"
+saw "curl exit 7" "  names curl's exit code"
+unset STUB_NET_FAIL
+
+mkdir -p "$WORK/copies/1.json"
+: > "$LOG"
+PATH="$BIN:$PATH" STUB_LOG="$LOG" PROXY_BODY_DIR="$WORK/copies" sh "$PROXY" post /api/comment "$COMMENT" > "$OUT" 2> "$ERR"
+rc=$?
+if [ "$rc" = 0 ]; then ok "a body copy that cannot be written leaves a sent write at exit 0"; else nok "a body copy that cannot be written leaves a sent write at exit 0" "exit $rc"; fi
+saw "could not write the body copy" "  and is said on stderr"
+mkdir -p "$WORK/copies2"; printf 'old' > "$WORK/copies2/1.json"; chmod 644 "$WORK/copies2/1.json"
+PATH="$BIN:$PATH" STUB_LOG="$LOG" PROXY_BODY_DIR="$WORK/copies2" sh "$PROXY" get /api/pulse > "$OUT" 2> "$ERR"
+if [ -n "$(find "$WORK/copies2/1.json" -perm 600 2>/dev/null)" ]; then ok "a body copy over an existing 0644 file is left mode 600"
+else nok "a body copy over an existing 0644 file is left mode 600" "mode is not 600"; fi
+
+STUB_BODY="$WORK/me.json"; export STUB_BODY
+mkdir -p "$WORK/ackcopies"
+PATH="$BIN:$PATH" STUB_LOG="$LOG" PROXY_BODY_DIR="$WORK/ackcopies" sh "$PROXY" ack > "$OUT" 2> "$ERR"
+if cmp -s "$WORK/me.json" "$WORK/ackcopies/ack-re-read.json"; then ok "ack keeps its re-read body beside the ack's"
+else nok "ack keeps its re-read body beside the ack's" "$(find "$WORK/ackcopies" -type f -exec basename {} \; | tr '\n' ' ')"; fi
+unset STUB_BODY
+
 printf '# %d tests, %d passed, %d failed\n' "$n" "$pass" "$fail"
 [ "$fail" = 0 ] || exit 1

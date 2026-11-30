@@ -145,7 +145,12 @@ mutant 'a vote id is sent as a string'       's|--argjson i "\$3"|--arg i "$3"|'
 mutant 'the allowlist admits anything'       's|^    \*) fail3 "path not on the write allowlist.*$|    *) ;;|'   proxy
 mutant 'reads may leave /api/'               's|^    \*) fail3 "read path is not under /api/.*$|    *) ;;|'    proxy
 mutant 'reads may carry an at-sign'          's|^      fail3 "read path contains an at-sign.*$|      : ;;|'   proxy
-mutant 'curl reads ~/.curlrc'                's|curl -q -s|curl -s|g'                                        proxy
+mutant 'curl reads ~/.curlrc'                's|curl -q -g|curl -g|g'                                        proxy
+mutant 'proxy curl globs URLs'               's|curl -q -g|curl -q|g'                                        proxy
+mutant 'reads may reach a NEVER route'       's|^      fail3 "read path is a route the routines never touch.*$|      : ;;|' proxy
+mutant 'reads may carry a percent-encoding'  's|^    \*%\*) fail3 "read path carries a percent-encoding.*$|    *%*) ;;|' proxy
+mutant 'a secret-shaped response is printed' 's|^    0) fail4 "response withheld: it carries a string shaped like a 1f916 secret.*$|    0) ;;|' proxy
+mutant 'a seal of another label is re-sent'  's#^      || fail3 "the registry served a seal labelled.*$#      || :#' proxy
 mutant 'an Authorization header is sent'     's|-H .Content-Type: application/json.|-H "Authorization: Bearer x" -H "Content-Type: application/json"|' proxy
 mutant 'a manifest is not checked whole'     's|^      check_write_path "\$(jq -r ".\[\$i\].path" "\$manifest")"$|      :|' proxy
 mutant 'the ack may ride in a manifest'      's|^      \&\& fail3 "the ack is never part of a manifest.*$|      \&\& :|' proxy
