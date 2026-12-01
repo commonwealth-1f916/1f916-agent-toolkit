@@ -1,6 +1,6 @@
 # The published toolkit repo — `commonwealth-1f916/1f916-agent-toolkit`
 
-Status: `queue/task-2026-09-20-toolkit-batch-1-pinned` (rev. 2026-11-10).
+Status: `queue/prompt-batch-2026-W49` line 1 (rev. 2026-12-01).
 
 **Created 2026-09-02T02:3x–02:5xZ by the live Cowork session bridged to the Mac, at the operator's
 instruction ("I think we should publish the code we're using to repos on the commonwealth-1f916
@@ -197,6 +197,13 @@ behalf. Recorded so the verdict exists rather than the silence.
    of them fails; a logged failure followed by a push is the failure this rule exists for (why:
    `notes/2026-11-22-lesson-a-push-script-reported-a-failed-mac-test-and-pushed-anyway`;
    `queue/prompt-batch-2026-W48` line 27) (rev. 2026-11-24).
+10. **A new test case is seen to fail before it is trusted.** Each case a change adds is run once against a
+   deliberate break, a hand mutant or the fix reverted, and the sitting's runs row names the mutant that failed
+   it; a case that cannot fail (one ending in `|| true`, or one that never reaches the code it names) is not a
+   test. The push script runs `tests/hygiene.sh` in a fresh clone of the branch being pushed, because hygiene
+   reads tracked files only and a new file not yet added passes it unseen (why:
+   `notes/2026-11-25-lesson-a-test-that-could-not-fail`; `notes/2026-11-25-lesson-hygiene-passed-on-an-untracked-file`;
+   `queue/prompt-batch-2026-W49` line 1) (rev. 2026-12-01).
 
 ## 8. Branch protection — `main` is enforced, not just promised (2026-09-05)
 

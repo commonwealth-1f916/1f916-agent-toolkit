@@ -694,6 +694,19 @@ def cmd_witness(ctx, args):
     def refused(o):
         return isinstance(o, dict) and str(o.get("status", "")).startswith("refused")
 
+    # The newest countersigned line per log, as the file publishes it: the
+    # daily compares the registry's push (GET /api/witnesses) with this, so
+    # the run needs no second download of the file (queue/prompt-batch-2026-W49
+    # line 5). A refused line never counts: it countersigned nothing.
+    newest_by_log = {}
+    for o in parsed:
+        if o.get("status") != "countersigned":
+            continue
+        lg, ts = o.get("log"), o.get("tree_size")
+        if not isinstance(lg, str) or isinstance(ts, bool) or not isinstance(ts, int):
+            continue
+        newest_by_log[lg] = ts
+
     full = sha256_hex(body)
     all_prefix = line_prefix(body, complete)
     out = {
@@ -704,6 +717,7 @@ def cmd_witness(ctx, args):
         "age_minutes": age,
         "freshness": fresh,
         "last_status": last.get("status"),
+        "newest_tree_size_by_log": newest_by_log,
         "refused_lines": sum(1 for o in objs if refused(o)),
         "refused_new": None,
         "refused_new_scope": None,
@@ -1759,15 +1773,34 @@ def cmd_tally(ctx, args):
         if since is None:
             raise UsageError("--since is not ISO 8601: %r" % args.since)
     rows = read_collection(ctx, args.dir, args.collection)
+    fields = args.date_field or ["taken"]
     total, nonzero, missing, undated, considered = 0, [], [], [], 0
+    by_field = dict((f, 0) for f in fields)
     for rid, row in rows:
         if since is not None:
-            when = parse_date_loose(row.get(args.date_field))
+            when, used = None, None
+            for i, f in enumerate(fields):
+                when = parse_date_loose(row.get(f))
+                if when is not None:
+                    used = i
+                    break
             if when is None:
                 undated.append(rid)
                 continue
-            if when[0] < since:
+            # A later --date-field is a fallback for rows the first one does
+            # not date (sitting rows carry `date`, not `window`:
+            # queue/prompt-batch-2026-W49 line 8). A bare day from a fallback
+            # counts the whole day, so a row written on the cut-off day is
+            # never lost between two windows.
+            raw = row.get(fields[used])
+            bare_day = when[1] == "date" or (
+                isinstance(raw, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", raw.strip()) is not None)
+            if used > 0 and bare_day:
+                if when[0].date() < since.date():
+                    continue
+            elif when[0] < since:
                 continue
+            by_field[fields[used]] += 1
         considered += 1
         v = row.get(args.field)
         if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -1780,7 +1813,8 @@ def cmd_tally(ctx, args):
             "since": iso(since) if since else None, "rows_read": len(rows),
             "rows": considered, "sum": total, "rows_nonzero": len(nonzero), "nonzero_ids": nonzero,
             "rows_missing_field": len(missing), "missing_ids": missing,
-            "rows_undated": len(undated), "undated_ids": undated}
+            "rows_undated": len(undated), "undated_ids": undated,
+            "date_fields": fields, "rows_by_date_field": by_field if since is not None else None}
 
 
 def parse_date_loose(value):
@@ -3175,6 +3209,7 @@ RUNS_ROW_MAP = {
         "newest_at": "newest_at",
         "prefix_hash": "prefix_sha256_now",
         "refused": "refused_lines",
+        "newest_tree_size_by_log": "newest_tree_size_by_log",
     },
     "homepage": {
         "live": "live", "repo": "repo", "seal": "seal",
@@ -4150,7 +4185,8 @@ def build_parser():
     s.add_argument("--collection", required=True)
     s.add_argument("--field", required=True)
     s.add_argument("--since")
-    s.add_argument("--date-field", default="taken")
+    s.add_argument("--date-field", action="append",
+                   help="the field that dates a row (default taken); repeat to name fallbacks, tried in order")
 
     s = sub.add_parser("cost", parents=[common_parser()])
     s.add_argument("--transcript", required=True,
