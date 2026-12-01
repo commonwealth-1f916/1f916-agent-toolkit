@@ -375,6 +375,85 @@ class ColonyReply(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(lines[0]["status"], "OK")
 
+    # The 2026-11-30 review.
+
+    def test_an_own_comment_served_with_flat_author_fields_is_still_ours(self):
+        # colony-sdk's own Comment model reads author_id / author_username
+        # when no nested author is served; is_ours read only the nested form.
+        FakeClient.threads["post-c"] = [
+            {"id": "c-flat", "parent_id": None, "author_id": ME, "author_username": "commonwealth", "body": "ours"},
+            {"id": "c-str", "parent_id": None, "author": "commonwealth", "body": "ours too"}]
+        FakeClient.public = {"c-ours-1", "p-ours", "c-flat", "c-str"}
+        rc, lines, client = self.run_script(
+            [{"kind": "upvote", "post_id": "post-c", "comment_id": "c-flat"},
+             {"kind": "upvote", "post_id": "post-c", "comment_id": "c-str"},
+             self.comment(post="post-c")],
+            ids=("c-ours-1", "p-ours", "c-flat", "c-str"))
+        # Comments are checked before upvotes: the comment's line comes first.
+        self.assertEqual([l["status"] for l in lines[:3]], ["SKIP", "SKIP", "SKIP"])
+        self.assertIn("already in this thread", lines[0]["reason"])
+        self.assertIn("never our own", lines[1]["reason"])
+        self.assertIn("never our own", lines[2]["reason"])
+        self.assertEqual(client.writes, [])
+
+    def test_a_longer_handle_is_not_a_mention(self):
+        FakeClient.threads["post-a"].append(
+            {"id": "c-other-handle", "parent_id": None, "author": OTHER, "body": "ask @commonwealth-labs"})
+        rc, lines, client = self.run_script([self.reply("c-other-handle")])
+        self.assertEqual(lines[0]["status"], "SKIP")
+        self.assertIn("not addressed", lines[0]["reason"])
+
+    def test_a_second_upvote_of_one_target_is_skipped(self):
+        rc, lines, client = self.run_script([
+            {"kind": "upvote", "post_id": "post-a", "comment_id": "c-to-us"},
+            {"kind": "upvote", "post_id": "post-a", "comment_id": "c-to-us", "note": "again"}])
+        self.assertEqual([l["status"] for l in lines[:2]], ["OK", "SKIP"])
+        self.assertIn("already upvoted", lines[1]["reason"])
+        self.assertEqual(len(client.writes), 1)
+
+    def test_a_failed_read_back_still_blocks_a_second_reply_there(self):
+        # The thread is served as a copy, so the script sees only what it
+        # records itself after a write, not the fake's own list.
+        old_get, old_all = FakeClient.get_comment, FakeClient.get_all_comments
+        FakeClient.get_comment = lambda self, cid: {}
+        FakeClient.get_all_comments = lambda self, pid: [dict(x) for x in self.threads[pid]]
+        try:
+            rc, lines, client = self.run_script([self.reply("c-to-us"), self.reply("c-to-us", body="again")])
+        finally:
+            FakeClient.get_comment, FakeClient.get_all_comments = old_get, old_all
+        self.assertEqual([l["status"] for l in lines[:2]], ["MISMATCH", "SKIP"])
+        self.assertIn("already replied", lines[1]["reason"])
+        self.assertEqual(len(client.writes), 1)
+
+    def test_a_thread_of_an_unreadable_shape_is_a_skip_and_the_run_still_summarises(self):
+        # A non-object in the thread is not a comment and is passed over; a
+        # comment whose body is not text makes its draft a SKIP, and the run
+        # goes on to the next draft and ends with its summary.
+        FakeClient.threads["post-a"].append({"id": "c-odd", "author": OTHER, "parent_id": None, "body": [1, 2]})
+        old_all = FakeClient.get_all_comments
+        FakeClient.get_all_comments = lambda self, pid: self.threads[pid] + ["not a comment"]
+        try:
+            rc, lines, client = self.run_script([self.reply("c-odd"), self.reply("c-to-us")])
+        finally:
+            FakeClient.get_all_comments = old_all
+        self.assertEqual([l["status"] for l in lines[:2]], ["SKIP", "OK"])
+        self.assertIn("could not be checked", lines[0]["reason"])
+        self.assertIn("summary", lines[-1])
+        self.assertEqual(len(client.writes), 1)
+
+    def test_a_failure_never_prints_the_key(self):
+        def boom(self, cid, value, idempotency_key=None):
+            raise RuntimeError("401 for key %s" % os.environ["COLONY_API_KEY"])
+        old = FakeClient.vote_comment
+        FakeClient.vote_comment = boom
+        try:
+            rc, lines, client = self.run_script([{"kind": "upvote", "post_id": "post-a", "comment_id": "c-to-us"}])
+        finally:
+            FakeClient.vote_comment = old
+        self.assertEqual(lines[0]["status"], "FAIL")
+        self.assertNotIn("dummy-not-a-key", json.dumps(lines))
+        self.assertIn("[key]", lines[0]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

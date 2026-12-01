@@ -522,5 +522,111 @@ if [ -n "$sig" ]; then
   else ok "28. the bearer is absent from curl's argv"; fi
 fi
 
+# ------------------------------------------------ the 2026-11-30 review
+# Each of these held the bearer, or a response, less tightly than the header
+# says: curl read ~/.curlrc and globbed paths, a failed scan read as clean, a
+# body file was written where it could hide a completed write.
+STUB_SEALS="$WORK/seals-wrong.json"; export STUB_SEALS
+run 2 "29. setup: a call that reaches the compare" seal-check
+if [ "$(grep -c '^CALL <-q> <-g> ' "$LOG")" = "$(grep -c '^CALL' "$LOG")" ] && [ -s "$LOG" ]
+then ok "29. every curl call starts -q -g: no ~/.curlrc, no URL globbing"
+else nok "29. every curl call starts -q -g: no ~/.curlrc, no URL globbing" "$(head -1 "$LOG")"; fi
+
+run 3 "30. a post body path of - is refused" post /api/comment -
+saw "may not begin with a dash" "30. and says why"
+no_calls "30. and made no network call"
+
+mkdir -p "$WORK/adir"
+run 3 "31. a --body-file path that is a directory is refused before any call" --body-file "$WORK/adir" seal-check
+saw "not a regular file" "31. and says why"
+no_calls "31. and made no network call"
+
+NOJQ="$WORK/nojq"; mkdir -p "$NOJQ"
+cp "$here/stub-curl" "$NOJQ/curl"; chmod +x "$NOJQ/curl"
+for c in sha256sum shasum node sed cut env sh awk mktemp cat; do
+  p=$(command -v "$c" 2>/dev/null) && ln -sf "$p" "$NOJQ/$c"
+done
+assert_double "$NOJQ" "32. PATH without jq"
+: > "$LOG"
+env -i PATH="$NOJQ" STUB_LOG="$LOG" \
+  BEARER="$D_BEARER" ED25519_PRIV="$D_SEED" HANDLE="$D_HANDLE" CITIZEN="$D_CITIZEN" \
+  sh "$GATE" post /api/comment "$WORK/real-body.json" > "$OUT" 2> "$ERR"
+got=$?
+if [ "$got" = 3 ]; then ok "32. no jq -> exit 3"
+else nok "32. no jq -> exit 3" "got $got"; fi
+saw "jq not found" "32. and names jq, not the body"
+no_calls "32. and made no network call"
+
+if [ -n "$sig" ]; then
+  STUB_SEALS="$WORK/seals-good.json"; export STUB_SEALS
+  printf '{"ok":true,"marker":"BODY-MARKER-7"}' > "$WORK/marked.json"
+  STUB_BODY="$WORK/marked.json"; export STUB_BODY
+
+  # An awk that fails whenever it is handed a file to read: the scan, never
+  # the header config (which reads none).
+  REALAWK=$(command -v awk)
+  mkdir -p "$WORK/awkbin"
+  cat > "$WORK/awkbin/awk" <<EOF
+#!/bin/sh
+for a in "\$@"; do [ -f "\$a" ] && exit 2; done
+exec "$REALAWK" "\$@"
+EOF
+  chmod +x "$WORK/awkbin/awk"
+  rm -f "$BD/scanfail.json"; : > "$LOG"
+  PATH="$WORK/awkbin:$BIN:$PATH" STUB_LOG="$LOG" \
+    BEARER="$D_BEARER" ED25519_PRIV="$D_SEED" HANDLE="$D_HANDLE" CITIZEN="$D_CITIZEN" \
+    sh "$GATE" --body-file "$BD/scanfail.json" seal-check > "$OUT" 2> "$ERR"
+  got=$?
+  if [ "$got" = 4 ]; then ok "33. a credential scan that could not run withholds the body (exit 4)"
+  else nok "33. a credential scan that could not run withholds the body (exit 4)" "got $got"; fi
+  saw "credential scan could not run" "33. and says the scan did not run"
+  if grep -q 'BODY-MARKER-7' "$OUT"; then nok "33. and the unscanned body is not printed" "it was printed"
+  else ok "33. and the unscanned body is not printed"; fi
+  if [ -e "$BD/scanfail.json" ]; then nok "33. and no body file is written" "it was written"
+  else ok "33. and no body file is written"; fi
+
+  # A body file that was already there, world-readable, is left mode 600.
+  printf 'old' > "$BD/existing.json"; chmod 644 "$BD/existing.json"
+  run 0 "34. --body-file onto an existing 0644 file" --body-file "$BD/existing.json" seal-check
+  if [ -n "$(find "$BD/existing.json" -perm 600 2>/dev/null)" ]
+  then ok "34. leaves it mode 600"
+  else nok "34. leaves it mode 600" "$(ls -l "$BD/existing.json")"; fi
+  unset STUB_BODY
+
+  # Children get only what they use: node never the bearer, curl never the seed.
+  REALNODE=$(command -v node)
+  mkdir -p "$WORK/envbin"
+  cat > "$WORK/envbin/node" <<EOF
+#!/bin/sh
+[ -n "\${BEARER:-}" ] && echo "node saw BEARER" >> "$WORK/envleak"
+exec "$REALNODE" "\$@"
+EOF
+  cat > "$WORK/envbin/curl" <<EOF
+#!/bin/sh
+[ -n "\${ED25519_PRIV:-}" ] && echo "curl saw ED25519_PRIV" >> "$WORK/envleak"
+exec "$BIN/curl" "\$@"
+EOF
+  chmod +x "$WORK/envbin/node" "$WORK/envbin/curl"
+  : > "$WORK/envleak"; : > "$LOG"
+  PATH="$WORK/envbin:$BIN:$PATH" STUB_LOG="$LOG" \
+    BEARER="$D_BEARER" ED25519_PRIV="$D_SEED" HANDLE="$D_HANDLE" CITIZEN="$D_CITIZEN" \
+    sh "$GATE" seal-check > "$OUT" 2> "$ERR"
+  got=$?
+  if [ "$got" = 0 ]; then ok "35. seal-check through the environment probes (exit 0)"
+  else nok "35. seal-check through the environment probes (exit 0)" "got $got: $(tr '\n' ' ' < "$ERR" | cut -c1-160)"; fi
+  if [ -s "$WORK/envleak" ]; then nok "35. node never holds the bearer and curl never the seed" "$(tr '\n' ';' < "$WORK/envleak")"
+  else ok "35. node never holds the bearer and curl never the seed"; fi
+
+  STUB_NET_FAIL=1; export STUB_NET_FAIL
+  run 4 "36. a curl failure after a passing gate" seal-check
+  saw "curl exit 7" "36. names curl's exit code"
+  unset STUB_NET_FAIL
+
+  run 0 "37. a read path with brackets is one request, sent as written" get '/api/search?q=[foo]'
+  calls "37. two calls: the seals GET and the one GET" 2
+  if grep -qF '<https://1f916.ai/api/search?q=[foo]>' "$LOG"; then ok "37. and the path reached curl unchanged"
+  else nok "37. and the path reached curl unchanged" "$(tail -1 "$LOG")"; fi
+fi
+
 printf '# %d tests, %d passed, %d failed\n' "$n" "$pass" "$fail"
 [ "$fail" = 0 ] || exit 1

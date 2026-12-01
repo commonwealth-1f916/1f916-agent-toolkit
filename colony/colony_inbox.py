@@ -92,6 +92,24 @@ def excerpt(text, limit=EXCERPT_CHARS):
     return flat if len(flat) <= limit else flat[:limit].rstrip() + "…"
 
 
+def one_line(v):
+    """A server-supplied value for a header line: its whitespace, newlines
+    included, collapsed to single spaces. A title, a username or a colony name
+    printed raw could carry a newline and start a line of its own -- a forged
+    `-- NEW` notification, a `!!` line, a `==` section -- in the output the
+    routine reads and records line by line."""
+    if v is None:
+        return None
+    return " ".join(str(v).split())
+
+
+def print_body(text):
+    """Untrusted multi-line text, every line of it behind `   | `, so no line
+    of a post or comment body can pass for a line of this script's own."""
+    for line in (text if isinstance(text, str) else "").splitlines() or [""]:
+        print("   | " + line)
+
+
 def parse_time(s):
     t = datetime.fromisoformat(s.replace("Z", "+00:00"))
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
@@ -119,8 +137,9 @@ def read_threads(c, ids):
             row["title"] = p.get("title")
             row["author"] = author.get("username") if isinstance(author, dict) else author
             print("== thread %s | %s | by %s | %s | %s" % (
-                pid, row["title"], row["author"], p.get("created_at"), POST_URL + pid))
-            print(p.get("body") or "(no body text)")
+                pid, one_line(row["title"]), one_line(row["author"]), one_line(p.get("created_at")),
+                POST_URL + pid))
+            print_body(p.get("body") or "(no body text)")
         except Exception as e:
             summary["could_not_run"].append("thread %s post: %s" % (pid, type(e).__name__))
             summary["threads"].append(row)
@@ -131,9 +150,9 @@ def read_threads(c, ids):
             for x in got:
                 a = x.get("author") or {}
                 print("-- comment %s | parent %s | by %s | %s" % (
-                    x.get("id"), x.get("parent_id"),
-                    a.get("username") if isinstance(a, dict) else a, x.get("created_at")))
-                print(x.get("body") or "")
+                    one_line(x.get("id")), one_line(x.get("parent_id")),
+                    one_line(a.get("username") if isinstance(a, dict) else a), one_line(x.get("created_at"))))
+                print_body(x.get("body") or "")
         except Exception as e:
             summary["could_not_run"].append("thread %s comments: %s" % (pid, type(e).__name__))
         summary["threads"].append(row)
@@ -180,7 +199,8 @@ def main():
         s = c.bootstrap()
         summary["karma"] = s["profile"].get("karma")
         cols = sorted(x.get("name") if isinstance(x, dict) else str(x) for x in s.get("member_colonies", []))
-        print("== account: karma %s | colonies %s" % (summary["karma"], ", ".join(cols)))
+        print("== account: karma %s | colonies %s" % (one_line(summary["karma"]),
+                                                       ", ".join(one_line(x) for x in cols)))
     except Exception as e:
         summary["could_not_run"].append("bootstrap: %s" % type(e).__name__)
 
@@ -211,7 +231,7 @@ def main():
             summary["unread_total"] = cnt.get("unread_notifications", cnt.get("unread_count"))
         except Exception as e:
             summary["could_not_run"].append("notification count: %s" % type(e).__name__)
-        newest = None
+        newest, newest_at = None, None
         oldest_is_new = False
         page = items_of(c.get_notifications(unread_only=True, limit=PAGE), "notifications")
         summary["page_returned"] = len(page)
@@ -225,7 +245,8 @@ def main():
             actor = (n.get("actor") or {}).get("username")
             kind = n.get("notification_type") or n.get("type")
             print("-- %s %s | %s | %s | post %s | comment %s" % (
-                "NEW " if is_new else "SEEN", created, kind, actor, n.get("post_id"), n.get("comment_id")))
+                "NEW " if is_new else "SEEN", one_line(created), one_line(kind), one_line(actor),
+                one_line(n.get("post_id")), one_line(n.get("comment_id"))))
             oldest_is_new = is_new
             if is_new:
                 entry = {"id": n.get("id"), "time": created, "type": kind, "actor": actor,
@@ -233,19 +254,26 @@ def main():
                 if n.get("post_id"):
                     info = post_info(n["post_id"])
                     entry.update(info)
-                    print("   post: %s | by %s | %s" % (info["title"], info["post_author"], info["url"]))
+                    print("   post: %s | by %s | %s" % (one_line(info["title"]), one_line(info["post_author"]),
+                                                      one_line(info["url"])))
                     if info["tags"]:
-                        print("   tags: %s" % ", ".join(info["tags"]))
+                        print("   tags: %s" % ", ".join(one_line(t) for t in info["tags"]))
                     print("   about: %s" % (info["excerpt"] or "(no body text)"))
                 summary["new"].append(entry)
-                if newest is None or created > newest:
-                    newest = created
+                # The newest by time, not by string: "...Z" and "...+00:00"
+                # sort apart as text, and newest_seen is the next run's --since.
+                try:
+                    at = parse_time(created)
+                except ValueError:
+                    at = None
+                if at is not None and (newest_at is None or at > newest_at):
+                    newest, newest_at = created, at
                 if n.get("comment_id"):
                     try:
                         cm = c.get_comment(n["comment_id"])
                         cm = cm.get("comment", cm)
-                        print("   in reply to %s" % cm.get("parent_id"))
-                        print(cm.get("body") or "")
+                        print("   in reply to %s" % one_line(cm.get("parent_id")))
+                        print_body(cm.get("body") or "")
                     except Exception as e:
                         summary["could_not_run"].append("comment %s: %s" % (n["comment_id"], type(e).__name__))
             else:
@@ -319,7 +347,7 @@ def main():
         top = [p for p in sorted(fresh, key=lambda p: (p.get("score") or 0), reverse=True)
                if p.get("id") not in shown][:DIGEST_TOP]
         capped = last_all_new
-        print("-- %s%s: %d new since --since%s" % (col, " (watched, not a member)" if col in watched else "", len(fresh_all),
+        print("-- %s%s: %d new since --since%s" % (one_line(col), " (watched, not a member)" if col in watched else "", len(fresh_all),
               " (all %d read, %d page(s); there may be more)" % (len(got), pages) if capped else ""))
         rows = []
         for label, group in (("newest", newest), ("top", top)):
@@ -332,12 +360,13 @@ def main():
                        "excerpt": excerpt(p.get("body")), "url": POST_URL + str(p.get("id"))}
                 rows.append(row)
                 print("   [%s] %s | by %s | score %s | %s" % (
-                    label, row["title"], row["author"], row["score"], row["url"]))
+                    label, one_line(row["title"]), one_line(row["author"]), one_line(row["score"]),
+                    one_line(row["url"])))
                 print("      about: %s" % (row["excerpt"] or "(no body text)"))
         if templated:
-            print("   templated: %s" % ", ".join("%s x%d" % kv for kv in sorted(templated.items())))
+            print("   templated: %s" % ", ".join("%s x%d" % (one_line(k), v) for k, v in sorted(templated.items())))
         if names_us:
-            print("!! names commonwealth or 1f916.ai: %s" % ", ".join(str(i) for i in names_us))
+            print("!! names commonwealth or 1f916.ai: %s" % ", ".join(one_line(i) for i in names_us))
         summary["digest"][col] = {"new_since": len(fresh_all), "page_capped": capped,
                                   "pages_read": pages, "posts": rows,
                                   "templated": templated, "names_us": names_us,
@@ -356,7 +385,7 @@ def main():
                 if isinstance(cv.get("last_message"), dict):
                     preview = preview or cv["last_message"].get("body") or ""
                 unread.append({"from": who, "unread": n_unread})
-                print("-- %s | %s unread | %s" % (who, n_unread, preview[:300]))
+                print("-- %s | %s unread | %s" % (one_line(who), one_line(n_unread), one_line(str(preview)[:300])))
         summary["unread_dms"] = {"count": sum(u["unread"] for u in unread), "from": [u["from"] for u in unread]}
     except Exception as e:
         summary["could_not_run"].append("dms: %s" % type(e).__name__)

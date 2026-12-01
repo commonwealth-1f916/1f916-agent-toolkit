@@ -143,6 +143,34 @@ class ColonyMarkRead(unittest.TestCase):
         _, out, _ = self.run_script("--summary", self.summary([{"id": nid(1)}]))
         self.assertNotIn("sekrit", json.dumps(out))
 
+    # The 2026-11-30 review.
+
+    def test_a_backlog_time_with_no_zone_is_read_as_utc(self):
+        # A naive time against the API's aware ones was a TypeError that
+        # aborted the whole clear as could-not-run.
+        rc, out, c = self.run_script("--backlog-up-to", "2026-11-10T10:00:00")
+        self.assertEqual(rc, 0, out)
+        want = [n["id"] for n in FakeClient.unread if n["created_at"] <= "2026-11-10T10:00:00Z"]
+        self.assertEqual(sorted(c.marked), sorted(want))
+
+    def test_a_backlog_clear_dated_in_the_future_is_refused(self):
+        rc, out, c = self.run_script("--backlog-up-to", "2999-01-01T00:00:00Z")
+        self.assertEqual(rc, 2)
+        self.assertEqual(FakeClient.instances, [])
+        self.assertEqual(out["marked"], 0)
+        self.assertTrue(out["could_not_run"])
+
+    def test_every_exit_prints_the_json_line(self):
+        rc, out, _ = self.run_script("--summary", self.summary([{"id": nid(1)}, {"time": "x"}]))
+        self.assertEqual(rc, 2)
+        self.assertIsNotNone(out)
+        self.assertEqual((out["marked"], out["mode"]), (0, "summary"))
+        del os.environ["COLONY_API_KEY"]
+        rc, out, _ = self.run_script("--summary", self.summary([{"id": nid(1)}]))
+        self.assertEqual(rc, 3)
+        self.assertIsNotNone(out)
+        self.assertIn("COLONY_API_KEY is empty or unset", out["could_not_run"])
+
 
 if __name__ == "__main__":
     unittest.main()

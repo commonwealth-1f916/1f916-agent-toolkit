@@ -279,5 +279,102 @@ if [ -n "${sig:-}" ]; then
   unset STUB_BODY STUB_POST_BODY
 fi
 
+# ------------------------------------------------ the 2026-11-30 review
+# Each of these got past the wrapper before: a shape defect hashed into a
+# MISMATCH, an ack sent beside the round's writes, a label that writes lines of
+# its own, credentials in every child's environment.
+STUB_SEALS="$WORK/seals-wrong.json"; export STUB_SEALS
+
+printf '1f916 continuity core v1\nhandle=%s\ncitizen=%s\r\nsecret=%s\ned25519_priv=%s\n' \
+  "$D_HANDLE" "$D_CITIZEN" "$D_BEARER" "$D_SEED" > "$WORK/crlf.txt"
+run 3 "21. a carriage return in a value is refused, not hashed into a mismatch" "$WORK/crlf.txt" wake
+saw "carriage return" "21. and named as one"
+no_calls "21. no network call was made"
+
+printf '1f916 continuity core v1\nhandle=%s\ncitizen=%s\nsecret=%s \ned25519_priv=%s\n' \
+  "$D_HANDLE" "$D_CITIZEN" "$D_BEARER" "$D_SEED" > "$WORK/space.txt"
+run 3 "22. whitespace in a value is refused" "$WORK/space.txt" wake
+saw "whitespace" "22. and named"
+no_calls "22. no network call was made"
+
+printf '1f916 continuity core v1\ncitizen=%s\nhandle=%s\nsecret=%s\ned25519_priv=%s\n' \
+  "$D_CITIZEN" "$D_HANDLE" "$D_BEARER" "$D_SEED" > "$WORK/order.txt"
+run 3 "23. fields out of the canonical order are refused" "$WORK/order.txt" wake
+saw "the order is handle, citizen, secret, ed25519_priv" "23. and the order is named"
+no_calls "23. no network call was made"
+
+cp "$GOOD" "$WORK/-dash.txt"
+: > "$LOG"
+( cd "$WORK" && PATH="$BIN:$PATH" STUB_LOG="$LOG" RUN_GATE="$GATE" sh "$RUN" -dash.txt wake ) > "$OUT" 2> "$ERR"
+got=$?
+if [ "$got" = 2 ]; then ok "24. a gate file named with a leading dash is read as a file (exit 2, the seal compare)"
+else nok "24. a gate file named with a leading dash is read as a file" "expected exit 2, got $got: $(tr '\n' ' ' < "$ERR" | cut -c1-160)"; fi
+
+chmod 644 "$GOOD"
+run 2 "25. a group- or world-readable gate file still runs" "$GOOD" wake
+saw "readable by group or others" "25. and is warned about"
+chmod 600 "$GOOD"
+run 2 "25. a mode-600 gate file" "$GOOD" wake
+if grep -q 'readable by group or others' "$ERR"; then nok "25. draws no warning" "warned anyway"
+else ok "25. draws no warning"; fi
+
+cat > "$WORK/manifest-ack-beside.json" <<'EOF'
+[{"path":"/api/comment","body":{"post_id":1,"body":"first"}},
+ {"path":"/api/me/ack","body":{"up_to":{"last_seen_comment_id":1}}}]
+EOF
+REALJQ=$(command -v jq)
+mkdir -p "$WORK/jqbin"
+cat > "$WORK/jqbin/jq" <<EOF
+#!/bin/sh
+if [ -n "\${BEARER:-}" ] || [ -n "\${ED25519_PRIV:-}" ]; then echo leaked >> "$WORK/jqenv"; fi
+exec "$REALJQ" "\$@"
+EOF
+chmod +x "$WORK/jqbin/jq"
+: > "$WORK/jqenv"; : > "$LOG"
+PATH="$WORK/jqbin:$BIN:$PATH" STUB_LOG="$LOG" RUN_GATE="$GATE" \
+  sh "$RUN" "$GOOD" act "$WORK/manifest-ack-beside.json" > "$OUT" 2> "$ERR"
+got=$?
+if [ "$got" = 3 ]; then ok "26. an ack beside other manifest steps is refused (exit 3)"
+else nok "26. an ack beside other manifest steps is refused" "expected exit 3, got $got"; fi
+saw "the ack is never part of a manifest with other steps" "26. and says why"
+no_calls "26. nothing was sent, not even the comment before it"
+if [ -s "$WORK/jqenv" ]; then nok "27. the wrapper's own jq runs without the credentials in its environment" "BEARER or ED25519_PRIV reached jq"
+else ok "27. the wrapper's own jq runs without the credentials in its environment"; fi
+
+printf '[{"path":"/api/comment","body":null}]' > "$WORK/manifest-nullbody.json"
+run 3 "28. a step whose body is not an object is refused" "$GOOD" act "$WORK/manifest-nullbody.json"
+saw "an object \"body\"" "28. and says what a body must be"
+no_calls "28. no network call was made"
+
+jq -n '[{path: "/api/comment\n== done", body: {}}]' > "$WORK/manifest-newline.json"
+run 3 "29. a path carrying a newline is refused before it is printed" "$GOOD" act "$WORK/manifest-newline.json"
+if grep -q '^== done' "$OUT"; then nok "29. and writes no forged == done line" "a forged line reached stdout"
+else ok "29. and writes no forged == done line"; fi
+no_calls "29. no network call was made"
+run 3 "29. the same for a get path" "$GOOD" get "$(printf '/api/pulse\n== done')"
+if grep -q '^== done' "$OUT"; then nok "29. get writes no forged == done line" "a forged line reached stdout"
+else ok "29. get writes no forged == done line"; fi
+
+if [ -n "${sig:-}" ]; then
+  STUB_SEALS="$WORK/seals-good.json"; export STUB_SEALS
+  printf '[{"path":"/api/me/ack","body":{"up_to":{"last_seen_comment_id":1}}}]' > "$WORK/manifest-ack-alone.json"
+  run 0 "30. an ack alone in a one-step manifest still runs (run-common s47)" "$GOOD" act "$WORK/manifest-ack-alone.json"
+  calls "30. two calls: the seals GET and the POST" 2
+
+  printf '{"ok":true,"ack_cursor":{"last_seen_comment_id":7}}' > "$WORK/me-ok2.json"
+  STUB_BODY="$WORK/me-ok2.json"; export STUB_BODY
+  RBD2="$WORK/bodies2"; mkdir -p "$RBD2"
+  : > "$LOG"
+  PATH="$BIN:$PATH" STUB_LOG="$LOG" RUN_GATE="$GATE" RUN_BODY_DIR="$RBD2" \
+    sh "$RUN" "$GOOD" ack > "$OUT" 2> "$ERR"
+  got=$?
+  if [ "$got" = 0 ]; then ok "31. ack with RUN_BODY_DIR set (exit 0)"
+  else nok "31. ack with RUN_BODY_DIR set (exit 0)" "expected exit 0, got $got: $(tr '\n' ' ' < "$ERR" | cut -c1-160)"; fi
+  if [ -f "$RBD2/ack-re-read.json" ] && cmp -s "$WORK/me-ok2.json" "$RBD2/ack-re-read.json"
+  then ok "31. and the re-read's body is written beside the ack's"
+  else nok "31. and the re-read's body is written beside the ack's" "$(find "$RBD2" -name '*.json' -exec basename {} \; | tr '\n' ' ')"; fi
+  unset STUB_BODY
+fi
+
 printf '\n# %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

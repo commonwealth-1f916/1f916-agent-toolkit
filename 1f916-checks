@@ -38,6 +38,7 @@ import argparse
 import base64
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -149,7 +150,11 @@ def parse_iso(text):
     if tz and tz != "Z":
         sign = 1 if tz[0] == "+" else -1
         digits = tz[1:].replace(":", "")
-        dt -= sign * datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+        try:
+            dt -= sign * datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+        except OverflowError:
+            # 0001-01-01T00:00+01:00 has no UTC instant a datetime can hold.
+            return None
     return dt
 
 
@@ -166,7 +171,12 @@ def ms_or_iso(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return datetime.datetime.fromtimestamp(value / 1000.0, tz=datetime.timezone.utc)
+        # An epoch no datetime can hold (1e20, NaN, nanoseconds) is not a
+        # time, the same as an unparseable string: None, never a crash.
+        try:
+            return datetime.datetime.fromtimestamp(value / 1000.0, tz=datetime.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     return parse_iso(value)
 
 
@@ -264,7 +274,9 @@ class Ctx(object):
                     time.sleep(2)
                     continue
                 raise CouldNotRun("fetch failed: " + last)
-            except (urllib.error.URLError, OSError) as e:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                # HTTPException is not an OSError: a body cut short
+                # (IncompleteRead) or a garbled status line lands here.
                 last = "%s from %s" % (getattr(e, "reason", e), url)
                 if attempt == 1:
                     time.sleep(2)
@@ -868,7 +880,10 @@ def cmd_bindings(ctx, args):
     ok = None
     if args.expect_thumbprint:
         t = args.expect_thumbprint
-        ok = any(k["thumbprint"] == t for k in active) and all(b["thumbprint"] == t for b in bindings)
+        # all() over no bindings is vacuously true; a record that lost its
+        # bindings is not one whose bindings all carry the key.
+        ok = (bool(bindings) and any(k["thumbprint"] == t for k in active)
+              and all(b["thumbprint"] == t for b in bindings))
     return {
         "citizen": args.citizen,
         "rows": len(bindings),
@@ -1140,18 +1155,26 @@ def cmd_witness_gaps(ctx, args):
         "silent_examples": silent[:3],
     }
     # One `git log --numstat` for every commit instead of one `git diff` per
-    # commit (review 12a; the walk was past 580 processes). `-m --first-parent`
-    # diffs a merge against its first parent, which is what the per-commit
-    # `diff <first parent> <sha>` did, and a root commit is diffed against the
-    # empty tree either way. Only the commits kept above are read.
-    stats = ctx.git(["log", "-m", "--first-parent", "--numstat", "--format=@@%H",
+    # commit (review 12a; the walk was past 580 processes). It walks the same
+    # history the log above did -- NOT --first-parent, which stops at a merge
+    # and never reaches a side branch's commits, so a rewrite merged in from
+    # one was read nowhere. `-m` gives a merge one block per parent, first
+    # parent first; only that first block is kept, which is the per-commit
+    # `diff <first parent> <sha>` the walk replaced. (A merge the log above
+    # kept differs from every parent, so its first block is never omitted.)
+    # A root commit is diffed against the empty tree either way. Only the
+    # commits kept above are read.
+    stats = ctx.git(["log", "-m", "--numstat", "--format=@@%H",
                      "HEAD", "--", args.path], cwd=clone)
     per_commit = {}
     current = None
     for line in stats.splitlines():
         if line.startswith("@@"):
-            current = line[2:].strip()
-            per_commit.setdefault(current, [])
+            sha = line[2:].strip()
+            # A repeated header is a merge's diff against a later parent.
+            current = None if sha in per_commit else sha
+            if current is not None:
+                per_commit[current] = []
         elif current is not None and line.strip():
             per_commit[current].append(line)
     non_append = []
@@ -1917,6 +1940,15 @@ def cmd_cost(ctx, args):
     tool_calls = {"bash": 0, "artifactdata": 0, "mcp": 0, "web": 0, "other": 0}
     messages = 0
     unparsed = 0
+    entries = 0
+    # A transcript writes each content block of one assistant message as its
+    # own line, and every one of those lines repeats the message's id and its
+    # whole usage. Summed per line, a message with thinking, text and a tool
+    # call is billed three times. Usage is therefore held per message id (the
+    # largest value each field reaches across its lines) and added once; a
+    # line with no id is its own message, as before.
+    by_id = {}
+    seen_tool_ids = set()
 
     for raw in raw_lines:
         if not raw.strip():
@@ -1931,26 +1963,48 @@ def cmd_cost(ctx, args):
         msg = obj.get("message")
         if not isinstance(msg, dict):
             continue
+        entries += 1
         if obj.get("type") != "assistant" and msg.get("role") != "assistant":
             continue
-        messages += 1
         is_synthetic = msg.get("model") == "<synthetic>"
-        bucket = synthetic if is_synthetic else tokens
-        if is_synthetic:
-            synthetic["messages"] += 1
+        mid = msg.get("id") if isinstance(msg.get("id"), str) and msg.get("id") else None
+        if mid is None or mid not in by_id:
+            messages += 1
+            if is_synthetic:
+                synthetic["messages"] += 1
+        values = {}
         usage = msg.get("usage")
         if isinstance(usage, dict):
             for src, dst in COST_USAGE_FIELDS:
                 v = usage.get(src)
                 if isinstance(v, bool) or not isinstance(v, int):
                     continue
+                values[dst] = v
+        if mid is None:
+            bucket = synthetic if is_synthetic else tokens
+            for dst, v in values.items():
                 bucket[dst] += v
+        else:
+            bucket, held = by_id.setdefault(mid, (synthetic if is_synthetic else tokens, {}))
+            for dst, v in values.items():
+                held[dst] = max(held.get(dst, v), v)
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
+                    bid = block.get("id")
+                    if isinstance(bid, str) and bid:
+                        if bid in seen_tool_ids:
+                            continue
+                        seen_tool_ids.add(bid)
                     tool_calls[_cost_tool_class(block.get("name"))] += 1
 
+    for bucket, held in by_id.values():
+        for dst, v in held.items():
+            bucket[dst] += v
+    if not entries:
+        raise CouldNotRun("no line of %s is a transcript message: not a session transcript"
+                          % args.transcript)
     return {"tokens": tokens, "synthetic": synthetic, "messages": messages,
             "tool_calls": tool_calls, "lines": len(raw_lines), "unparsed_lines": unparsed}
 
@@ -1970,7 +2024,12 @@ def cmd_cost(ctx, args):
 # an off-list entry carries a tool-call index, a reason from the fixed set
 # below, a method word and a path cut to a safe alphabet.
 
-REGISTRY_URL_RE = re.compile(r"https?://1f916\.ai(?![A-Za-z0-9.-])([^\s'\"<>)\\|;&]*)")
+# The host as a client resolves it: scheme and host in any case, an optional
+# user@ before it, an optional trailing dot and port after it. The port is
+# consumed here so it never reads as part of the path.
+REGISTRY_URL_RE = re.compile(
+    r"(?i:https?)://(?:[^\s/?#@'\"<>]*@)?(?i:1f916\.ai)\.?(?::\d*)?(?![A-Za-z0-9.@-])"
+    r"([^\s'\"<>)\\|;&]*)")
 PROXY_WORD_RE = re.compile(r"(?:^|/)1f916-proxy$")
 REQUEST_WRITE_PATHS = (
     "/api/comment", "/api/vote", "/api/me/ack", "/api/seal", "/api/post",
@@ -2011,6 +2070,17 @@ ANY_REDIRECT_RE = re.compile(r"(?:^|[;&|(\n])\s*([A-Za-z0-9_./-]+)\b[^\n;&]*?(?<
 MENTION_ONLY_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 SHELL_LOOP_RE = re.compile(r"(?:^|[\s;&|(])(?:for|while|until)\s[^\n]*?(?:;|\n)\s*do(?:\s|$)", re.S)
 REQUEST_CLIENT_WORD_RE = re.compile(r"(?:^|[\s;&|(/])(?:curl|wget|nc|ncat|openssl)(?:\s|$)")
+# What may stand before the program a segment runs without being it: a
+# NAME=value assignment, the keywords that open a command, and wrappers that
+# run the next word. `resp=$(curl -d ...)`, `timeout 30 curl -d ...` and
+# `if curl -d ...; then` each run curl, and read as a mention before this.
+SHELL_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+SHELL_KEYWORDS = ("if", "then", "elif", "else", "do", "while", "until", "time")
+SHELL_WRAPPERS = ("env", "command", "builtin", "exec", "nohup", "nice", "sudo",
+                  "stdbuf", "timeout", "xargs")
+SHELL_INTERPRETERS = ("sh", "bash", "dash", "zsh", "ksh", "python", "python3")
+TIMEOUT_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+PINNED_TOOLS = ("1f916-checks", "1f916-pin")
 
 
 def _mention_only_tool(name):
@@ -2022,26 +2092,96 @@ def _runs_a_client(command):
 
 
 def _safe_path(path):
+    """The path as the client sends it, cut to a safe alphabet: query and
+    fragment dropped, %xx decoded and `.`/`..` segments resolved as curl
+    resolves them, so `/api/x/../keys` is read as the `/api/keys` it reaches."""
     path = (path or "").split("?", 1)[0].split("#", 1)[0]
-    return re.sub(r"[^A-Za-z0-9/_.-]", "", path)[:80] or "/"
+    path = re.sub(r"[^A-Za-z0-9/_.-]", "", urllib.parse.unquote(path))
+    kept = []
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if kept:
+                kept.pop()
+            continue
+        kept.append(part)
+    return ("/" + "/".join(kept))[:80]
 
 
 def _never_route(path):
+    path = path.lower()
     return any(path == p or path.startswith(p + "/") for p in REQUEST_NEVER_PREFIXES)
 
 
 def _shell_words(command):
+    """Shell words, with ; & | and newlines split off as words of their own
+    even where no space surrounds them (`cd x&&curl ...`), and < > kept apart
+    so `2>&1` is a redirection, not a separator. A backslash-newline is the
+    line continuation the shell removes."""
+    text = command.replace("\\\r\n", " ").replace("\\\n", " ")
     try:
-        return shlex.split(command, posix=True)
+        lex = shlex.shlex(text, posix=True, punctuation_chars=";&|<>\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
     except ValueError:
-        return command.split()
+        return text.split()
+
+
+def _is_separator(word):
+    return bool(word) and (word in REQUEST_SEPARATORS or set(word) <= set(";&|\n"))
+
+
+def _word_name(word):
+    """The program a word names: `$(curl`, `(curl` and `/usr/bin/curl` are curl."""
+    return os.path.basename(word.lstrip("$(`{!"))
+
+
+def _program(seg):
+    """(index, name) of the program a segment runs, or (None, "")."""
+    i = 0
+    while i < len(seg):
+        w = seg[i]
+        m = SHELL_ASSIGN_RE.match(w)
+        if m:
+            rest = w[m.end():]
+            if not rest.startswith(("$(", "`")):
+                i += 1
+                continue
+            w = rest
+        name = _word_name(w)
+        if not name or name in SHELL_KEYWORDS:
+            i += 1
+            continue
+        if name in SHELL_WRAPPERS:
+            i += 1
+            while i < len(seg) and seg[i].startswith("-"):
+                i += 1
+            if name == "timeout" and i < len(seg) and TIMEOUT_DURATION_RE.match(seg[i]):
+                i += 1
+            continue
+        return i, name
+    return None, ""
+
+
+def _script_at(seg, prog_at, prog):
+    """Index of the script word when the program is an interpreter
+    (`sh tools/1f916-proxy`, `python3 -I 1f916-checks`), else None."""
+    if prog_at is None or prog not in SHELL_INTERPRETERS:
+        return None
+    j = prog_at + 1
+    while j < len(seg) and seg[j].startswith("-"):
+        j += 1
+    return j if j < len(seg) else None
 
 
 def _segments(words):
     """Split shell words at the separators, so one program's flags are read alone."""
     seg = []
     for w in words:
-        if w in REQUEST_SEPARATORS:
+        if _is_separator(w):
             if seg:
                 yield seg
             seg = []
@@ -2114,8 +2254,18 @@ def _classify_bash(command, counts, flag, shell_files=None):
     client = _runs_a_client(command)
     writes_here = 0
     for seg in _segments(words):
-        prog = os.path.basename(seg[0]) if seg else ""
-        proxy_at = next((i for i, w in enumerate(seg) if PROXY_WORD_RE.search(w)), None)
+        prog_at, prog = _program(seg)
+        script_at = _script_at(seg, prog_at, prog)
+        script = os.path.basename(seg[script_at]) if script_at is not None else ""
+        # The proxy only when it is what runs -- itself, or the script a shell
+        # is handed. A word that merely names it (`curl ... -o 1f916-proxy`)
+        # exempts nothing.
+        if prog_at is not None and PROXY_WORD_RE.search(prog):
+            proxy_at = prog_at
+        elif script_at is not None and PROXY_WORD_RE.search(seg[script_at]):
+            proxy_at = script_at
+        else:
+            proxy_at = None
         urls = [m.group(1) or "/" for w in seg for m in REGISTRY_URL_RE.finditer(w)]
         if proxy_at is not None:
             verb = seg[proxy_at + 1] if proxy_at + 1 < len(seg) else ""
@@ -2161,7 +2311,7 @@ def _classify_bash(command, counts, flag, shell_files=None):
             continue
         seen_url = True
         if prog in ("curl", "wget"):
-            write = _write_shaped(seg[1:])
+            write = _write_shaped(seg[prog_at + 1:])
             for u in urls:
                 path = _safe_path(u)
                 if write:
@@ -2170,7 +2320,7 @@ def _classify_bash(command, counts, flag, shell_files=None):
                     counts["gets"] += 1
                     if _never_route(path):
                         flag(WHY_NEVER, "GET", path)
-        elif any(os.path.basename(w) in ("1f916-checks", "1f916-pin") for w in seg):
+        elif prog in PINNED_TOOLS or script in PINNED_TOOLS:
             counts["pinned_tool_calls"] += 1
         elif REQUEST_CODE_RE.search(" ".join(seg)) or prog in ("nc", "ncat", "openssl", "http", "https"):
             for u in urls:
@@ -2219,6 +2369,7 @@ def cmd_requests(ctx, args):
     off_list = []
     tool_calls = 0
     unparsed = 0
+    entries = 0
     shell_files = {}
     for raw in data.split(b"\n"):
         if not raw.strip():
@@ -2231,6 +2382,7 @@ def cmd_requests(ctx, args):
         msg = obj.get("message") if isinstance(obj, dict) else None
         if not isinstance(msg, dict):
             continue
+        entries += 1
         if obj.get("type") != "assistant" and msg.get("role") != "assistant":
             continue
         content = msg.get("content")
@@ -2275,6 +2427,12 @@ def cmd_requests(ctx, args):
                     for m in found:
                         if _never_route(_safe_path(m.group(1))):
                             flag(WHY_NEVER, "?", _safe_path(m.group(1)))
+    if not entries:
+        # An empty file, one JSON object, a format this does not read: no
+        # line is a transcript message, and "clean" over it would be a check
+        # that read nothing reported as one that found nothing (rule 4).
+        raise CouldNotRun("no line of %s is a transcript message: not a session transcript"
+                          % args.transcript)
     return {"tool_calls_examined": tool_calls, "unparsed_lines": unparsed,
             "registry": counts, "off_list": off_list,
             "verdict": "clean" if not off_list else "off-list"}
@@ -2557,6 +2715,13 @@ def cmd_prompt_integrity(ctx, args):
         buckets.setdefault(entry["verdict"], []).append(tid)
         results.append(entry)
 
+    if not results:
+        # A trigger with no prompt is skipped, so a payload where none carries
+        # one -- the slim file the runs save, or --only ids it does not hold --
+        # compares nothing, and empty buckets over it would read as a clean audit.
+        raise CouldNotRun("no trigger in %s carries derived_state.prompt%s: nothing was "
+                          "compared (a RAW list_triggers payload is needed)"
+                          % (args.trigger_json, " among the --only ids" if args.only else ""))
     out = {"collection": args.collection, "triggers_with_prompts": len(results),
            "results": results,
            "match": buckets.get("match", []), "mismatch": buckets.get("mismatch", []),
@@ -2937,7 +3102,9 @@ def cmd_all(ctx, args):
         except _Skip as e:
             skipped[display] = str(e)
             continue
-        ctx.timeout = ALL_PART_TIMEOUT.get(base_name, base_timeout)
+        # A part's own floor raises the timeout; it never lowers one the
+        # caller asked for.
+        ctx.timeout = max(base_timeout, ALL_PART_TIMEOUT.get(base_name, base_timeout))
         try:
             result = COMMANDS[command](ctx, part_args)
             # A part with a partial result (watch, when one of its rows could
@@ -2959,6 +3126,10 @@ def cmd_all(ctx, args):
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             parts[display] = {"status": "could_not_run",
                               "reason": "unexpected input shape: %s: %s" % (type(e).__name__, e)}
+            failed.append(display)
+        except (OSError, OverflowError) as e:
+            parts[display] = {"status": "could_not_run",
+                              "reason": "%s: %s" % (type(e).__name__, e)}
             failed.append(display)
         finally:
             ctx.timeout = base_timeout
@@ -3324,8 +3495,14 @@ def cmd_runs_chain(ctx, args):
     rows.sort(key=lambda x: x[0])
     log = args.log or "runs-%s" % args.kind
     if not rows:
-        return {"status": "found_nothing", "kind": args.kind, "log": log,
-                "reason": "no runs row of kind %r in %s" % (args.kind, args.dir)}
+        # status/reason in a result are overwritten by main(); only the
+        # override pair survives, so found_nothing is said through it. The
+        # keys a caller records are present as nulls, never missing.
+        return {"kind": args.kind, "log": log, "rows_of_kind": 0, "links": 0,
+                "genesis_id": None, "breaks": [], "head_id": None, "head": None,
+                "count": 0, "line": None, "line_sha256": None, "chained": False,
+                "status_override": "found_nothing",
+                "reason_override": "no runs row of kind %r in %s" % (args.kind, args.dir)}
     by_id = dict(rows)
     first = None
     links, breaks = 0, []
@@ -3597,7 +3774,10 @@ def _sweep_fetch(ctx, url):
     req = _request(url)
     try:
         with urllib.request.urlopen(req, timeout=ctx.timeout) as resp:
-            wire = resp.read()
+            # The same ceiling Ctx.fetch reads under (review 12b): the wire is
+            # capped as well as the decoded body, so an identity-encoded page
+            # of gigabytes is could-not-run, not this process's memory.
+            wire = _read_capped(resp, ctx.max_bytes, url)
             status = resp.status
             body = _decode_body(wire, resp.headers.get("Content-Encoding"), ctx.max_bytes, url)
     except urllib.error.HTTPError as e:
@@ -3605,7 +3785,7 @@ def _sweep_fetch(ctx, url):
         if e.code == 429:
             raise _Http429(_retry_after_seconds(e.headers.get("Retry-After") if e.headers else None))
         raise CouldNotRun("fetch failed: HTTP %d from %s" % (e.code, url))
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise CouldNotRun("fetch failed: %s from %s" % (getattr(e, "reason", e), url))
     rec.update(status=status, bytes=len(body), wire_bytes=len(wire), sha256=sha256_hex(body))
     if not 200 <= status < 300:
@@ -3686,6 +3866,16 @@ def cmd_changes_sweep(ctx, args):
         # Resume discards whatever the dead walk appended after its last
         # committed page, so a page is never in the file twice.
         mode = "r+b" if (st["started"] and os.path.exists(args.out)) else "wb"
+        # The rows earlier pages matched live only in that file: one that is
+        # gone, or shorter than the state says it was, would be restarted
+        # empty or padded with NUL bytes under counts that still include them.
+        if st["started"] and st["matched"]:
+            have = os.path.getsize(args.out) if os.path.exists(args.out) else None
+            if have is None or have < st["out_bytes"]:
+                raise CouldNotRun("--out %s %s, but the state records %d bytes of matched rows "
+                                  "from earlier pages; name a new --state to start the walk again"
+                                  % (args.out, "is missing" if have is None else "holds %d bytes" % have,
+                                     st["out_bytes"]))
         out_fh = open(args.out, mode)
         out_fh.seek(st["out_bytes"] if mode == "r+b" else 0)
         out_fh.truncate()
@@ -4104,6 +4294,14 @@ def main(argv=None):
         # A payload of a shape nobody anticipated. Said as not-run, never as ok.
         base.update(status="could_not_run", reason="unexpected input shape: %s: %s"
                     % (type(e).__name__, e), inputs=ctx.inputs if ctx else {"urls": [], "files": []})
+        emit(base)
+        return EXIT_NOT_RUN
+    except (OSError, OverflowError) as e:
+        # A file that could not be read or written (--write, --out, --state,
+        # a --dir member), or a number no clock can hold: still exit 3 with
+        # the JSON, never a traceback and an exit code the contract lacks.
+        base.update(status="could_not_run", reason="%s: %s" % (type(e).__name__, e),
+                    inputs=ctx.inputs if ctx else {"urls": [], "files": []})
         emit(base)
         return EXIT_NOT_RUN
     except CouldNotRun as e:

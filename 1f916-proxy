@@ -27,7 +27,9 @@
 #                                        seal (the liveness form: proves the
 #                                        credential was used, not that the key
 #                                        is held now -- a routine holds no key)
-#   1f916-proxy get PATH                 one GET; PATH must be /api/...
+#   1f916-proxy get PATH                 one GET; PATH must be /api/..., with
+#                                        no percent-encoding before its query,
+#                                        and none of the NEVER routes below
 #   1f916-proxy post PATH BODY-FILE      one POST through the allowlist (never
 #                                        /api/vote: use `vote`)
 #   1f916-proxy vote post|comment ID     one vote, its body built here as
@@ -39,7 +41,11 @@
 #                                        the ack_cursor it serves, whole and alone
 #
 # If PROXY_BODY_DIR names a writable directory, each step's response body is
-# also written there as <n>.json. Stdout is unchanged either way.
+# also written there as <n>.json (mode 600), and the ack's re-read as
+# ack-re-read.json. Stdout is unchanged either way; a copy that cannot be
+# written is a warning on stderr, never a change of exit code. A response
+# carrying a string of the bearer's shape (1f916_sk_...) is withheld: not
+# printed, not kept, exit 4.
 #
 # THE WRITE ALLOWLIST (eight paths: every write the 12:00 routine's prompt
 # names, and nothing else -- the operator's decision of 2026-11-10, when the
@@ -53,7 +59,9 @@
 # Everything else is refused by name before any network call: /api/rotate,
 # every key and custody route, mandates, the doorbell, withdrawal, tags, the
 # cadence and attestations stay out. Adding a path is a pinned change and a
-# decision, never a convenience.
+# decision, never a convenience. The same NEVER routes are refused for `get`:
+# /api/keys and below, /api/rotate, /api/mandates, /api/doorbell*,
+# /api/withdraw, /api/tag, /api/me/cadence, /api/attestations.
 #
 # Exit codes: 0 done; 3 could not run (usage, refused path, bad input, a seal
 # the registry does not publish); 4 the registry or the network failed.
@@ -87,8 +95,23 @@ check_read_path() {
     *) fail3 "read path is not under /api/: $1 -- no network call made" ;;
   esac
   case "$1" in
-    *@*|*\\*|*[[:space:]]*|*//*|*/../*|*/..)
-      fail3 "read path contains an at-sign, a backslash, whitespace, a double slash or a dot-dot segment: $1 -- no network call made" ;;
+    *@*|*\\*|*[[:space:]]*|*[[:cntrl:]]*|*//*|*/../*|*/..)
+      fail3 "read path contains an at-sign, a backslash, whitespace, a control character, a double slash or a dot-dot segment: $1 -- no network call made" ;;
+  esac
+  # The path part, before any query or fragment. A percent-encoding there is
+  # refused: %2e%2e or %6Beys spells, to a server that decodes before it
+  # routes, a path the checks here never saw. No route a routine reads needs one.
+  p=${1%%[?#]*}
+  case "$p" in
+    *%*) fail3 "read path carries a percent-encoding before its query: $1 -- no network call made" ;;
+  esac
+  # The routes the routine prompts list as NEVER are refused here too, for
+  # reads as for writes: this program is the chokepoint, and a request the
+  # prompts forbid is not sent and then reported by `1f916-checks requests`.
+  lp=$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')
+  case "$lp" in
+    /api/keys|/api/keys/*|/api/rotate|/api/rotate/*|/api/mandates|/api/mandates/*|/api/doorbell*|/api/withdraw|/api/withdraw/*|/api/tag|/api/tag/*|/api/me/cadence|/api/me/cadence/*|/api/attestations|/api/attestations/*)
+      fail3 "read path is a route the routines never touch: $1 -- no network call made" ;;
   esac
 }
 
@@ -99,14 +122,37 @@ check_write_path() {
   esac
 }
 
-# emit <status> <body-file> -- print, keep a copy if asked, map the status.
+# keep_copy <body-file> <name> -- the PROXY_BODY_DIR copy, mode 600 even over
+# a file already there. A copy that cannot be written is said on stderr and
+# changes no exit code: the response is printed already, and a write the
+# registry accepted must not read as one it refused.
+keep_copy() {
+  [ -n "${PROXY_BODY_DIR:-}" ] || return 0
+  ( umask 077; cat "$1" > "$PROXY_BODY_DIR/$2" && chmod 600 "$PROXY_BODY_DIR/$2" ) 2>/dev/null \
+    || printf '1f916-proxy: warning: could not write the body copy %s/%s; the response is printed above\n' "$PROXY_BODY_DIR" "$2" >&2
+}
+
+# scan_body <body-file> -- this program never holds the bearer, but the egress
+# proxy attaches it to every request, and a response that echoed it would land
+# in the transcript or a body copy. The bearer's published shape is
+# 1f916_sk_<token> (docs/registry-api.md); a body carrying that shape, or one
+# the scan could not read, is withheld (exit 4) before it is printed or kept.
+scan_body() {
+  grep -Eq '1f916_sk_[0-9A-Za-z]{16,}' "$1" 2>/dev/null
+  case $? in
+    0) fail4 "response withheld: it carries a string shaped like a 1f916 secret (1f916_sk_...)" ;;
+    1) ;;
+    *) fail4 "response withheld: the credential scan could not read it" ;;
+  esac
+}
+
+# emit <status> <body-file> -- scan, print, keep a copy if asked, map the status.
 emit() {
   nstep=$((nstep + 1))
   printf 'http: %s\n' "$1"
+  scan_body "$2"
   cat "$2"; printf '\n'
-  if [ -n "${PROXY_BODY_DIR:-}" ]; then
-    ( umask 077; cat "$2" > "$PROXY_BODY_DIR/$nstep.json" ) || fail4 "could not write the body file"
-  fi
+  keep_copy "$2" "$nstep.json"
   [ -n "$1" ] || fail4 "no HTTP status from curl"
   case "$1" in
     2[0-9][0-9]) ;;
@@ -115,23 +161,32 @@ emit() {
 }
 
 # `-q` must come first: it stops curl reading a ~/.curlrc, which could add a
-# header or a proxy this program did not choose. No -H Authorization, ever.
+# header or a proxy this program did not choose. `-g` turns off URL globbing,
+# so a path holding [ ] or { } is one request for that path, never many
+# requests each carrying the attached credential. No -H Authorization, ever.
+# Each response file is created empty first: curl writes no -o file for an
+# empty body, and the scan in emit reads one that is not there as unreadable.
 do_get() {  # do_get PATH
-  out="$TMPD/get"
-  status=$(curl -q -s --proto '=https' --max-time 30 -o "$out" -w '%{http_code}' \
-    "$REGISTRY$1") || fail4 "network failure on GET $1"
+  out="$TMPD/get"; : > "$out"
+  status=$(curl -q -g -s --proto '=https' --max-time 30 -o "$out" -w '%{http_code}' \
+    "$REGISTRY$1") || { rc=$?; fail4 "network failure on GET $1 (curl exit $rc)"; }
   emit "$status" "$out"
 }
 
 do_post() {  # do_post PATH BODY-FILE
   check_write_path "$1"
+  # `-` would be read from stdin twice -- by jq to check it, then by curl's
+  # @- to send what jq left, which is nothing; `-x` would be an option.
+  case "$2" in
+    -*) fail3 "body file path may not begin with a dash: $2 -- no network call made" ;;
+  esac
   [ -f "$2" ] || fail3 "body file not found: $2"
   [ -r "$2" ] || fail3 "body file is not readable: $2"
   jq -e 'type == "object"' "$2" >/dev/null 2>&1 || fail3 "body is not a JSON object: $2"
-  out="$TMPD/post"
-  status=$(curl -q -s --proto '=https' --max-time 30 -o "$out" -w '%{http_code}' \
+  out="$TMPD/post"; : > "$out"
+  status=$(curl -q -g -s --proto '=https' --max-time 30 -o "$out" -w '%{http_code}' \
     -H 'Content-Type: application/json' -X POST --data-binary @"$2" \
-    "$REGISTRY$1") || fail4 "network failure on POST $1"
+    "$REGISTRY$1") || { rc=$?; fail4 "network failure on POST $1 (curl exit $rc)"; }
   emit "$status" "$out"
 }
 
@@ -145,9 +200,14 @@ case "$verb" in
     esac
     printf '== seal-check\n'
     seals="$TMPD/seals"
-    curl -q -sf --proto '=https' --max-time 30 \
+    curl -q -g -sf --proto '=https' --max-time 30 \
       "$REGISTRY/api/seals?citizen=$2&label=continuity-core" > "$seals" \
       || fail4 "could not fetch the published seal"
+    # The served seal must be the continuity-core seal: a route that ignored
+    # the label would serve another, re-sent here under the wrong label.
+    label=$(jq -r '.latest.label // empty' "$seals")
+    [ -z "$label" ] || [ "$label" = continuity-core ] \
+      || fail3 "the registry served a seal labelled $label for continuity-core -- nothing sent"
     hash=$(jq -r '.latest.hash // empty' "$seals")
     sig=$(jq -r '.latest.signature // empty' "$seals")
     printf '%s' "$hash" | grep -Eq '^[0-9a-f]{64}$' || fail3 "the registry publishes no continuity-core hash for $2"
@@ -187,10 +247,15 @@ case "$verb" in
     ;;
   act)
     [ $# -eq 2 ] || usage
-    manifest="$2"
-    [ -f "$manifest" ] || fail3 "manifest not found: $manifest"
+    [ -f "$2" ] || fail3 "manifest not found: $2"
+    # Checked and executed from one private copy, so the steps sent are the
+    # steps checked -- the vote and ack exclusions below included -- even if
+    # the file is rewritten while the manifest runs, and a name beginning
+    # with a dash is never read by jq as an option.
+    manifest="$TMPD/manifest"
+    cp -- "$2" "$manifest" || fail3 "could not copy the manifest: $2"
     jq -e 'type == "array" and length > 0' "$manifest" >/dev/null 2>&1 \
-      || fail3 "manifest is not a non-empty JSON array: $manifest"
+      || fail3 "manifest is not a non-empty JSON array: $2"
     jq -e 'all(.[]; (.path|type) == "string" and (.body|type) == "object")' "$manifest" >/dev/null 2>&1 \
       || fail3 "every manifest step needs a string \"path\" and an object \"body\""
     # Every path is checked before the first request, so a manifest with one
@@ -220,13 +285,18 @@ case "$verb" in
   ack)
     [ $# -eq 1 ] || usage
     printf '== ack re-read\n'
-    me="$TMPD/me"
-    status=$(curl -q -s --proto '=https' --max-time 30 -o "$me" -w '%{http_code}' \
-      "$REGISTRY/api/me?cursor_mode=id") || fail4 "network failure on the ack re-read"
+    me="$TMPD/me"; : > "$me"
+    status=$(curl -q -g -s --proto '=https' --max-time 30 -o "$me" -w '%{http_code}' \
+      "$REGISTRY/api/me?cursor_mode=id") || { rc=$?; fail4 "network failure on the ack re-read (curl exit $rc)"; }
     case "$status" in
       2[0-9][0-9]) printf 'http: %s\n' "$status" ;;
       *) fail4 "the ack re-read answered $status -- nothing acked" ;;
     esac
+    # The re-read is a step too: its body, which holds the cursor acked below,
+    # is kept beside the ack's own when PROXY_BODY_DIR is set -- after the
+    # same scan every printed body gets.
+    scan_body "$me"
+    keep_copy "$me" "ack-re-read.json"
     jq -e '.ack_cursor | type == "object"' "$me" >/dev/null 2>&1 \
       || fail3 "the re-read served no ack_cursor object -- nothing acked (a numeric ack is the legacy contract)"
     # Lifted whole: nothing reads a field inside it.

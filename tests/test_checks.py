@@ -493,6 +493,15 @@ class Record(Base):
         self.assertFalse(out["thumbprint_ok"])
         self.assertIsNone(self.run_checks("bindings")["thumbprint_ok"])
 
+    def test_a_record_with_no_bindings_is_not_thumbprint_ok(self):
+        rec = fixture_json("record.json")
+        thumb = rec["keys"][0]["thumbprint"]
+        rec["bindings"] = []
+        self.serve(RECORD_URL, rec)
+        out = self.run_checks("bindings", "--expect-thumbprint", thumb)
+        self.assertEqual(out["rows"], 0)
+        self.assertIs(out["thumbprint_ok"], False)
+
     def test_model_action_table(self):
         record = self.write("record.json", {"model": "model-a"})
         me = lambda rem: self.write("me%s.json" % rem, {"model_correction": {"remaining": rem, "resets_at": "2026-09-18T00:00:00Z"}})
@@ -707,6 +716,58 @@ class FetchCap(unittest.TestCase):
         self.assertIn("exceeds", str(cm.exception))
         self.assertGreater(mod.MAX_FETCH_BYTES, 16 * 1024 * 1024)
 
+    class Served(object):
+        """What urlopen hands back: a body, or a read that fails part way."""
+        def __init__(self, data=b"", fail=None):
+            self.data, self.pos, self.fail = data, 0, fail
+            self.status, self.headers = 200, {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, n=-1):
+            if self.fail is not None:
+                raise self.fail
+            return FetchCap.Resp.read(self, n)
+
+    def serving(self, mod, served):
+        from unittest import mock
+        stack = __import__("contextlib").ExitStack()
+        stack.enter_context(mock.patch.object(mod.urllib.request, "urlopen",
+                                              lambda req, timeout=None: served))
+        stack.enter_context(mock.patch.object(mod.time, "sleep", lambda s: None))
+        return stack
+
+    def test_the_sweep_reads_under_the_same_cap(self):
+        # _sweep_fetch called resp.read() whole; only the decoded body was capped.
+        mod = load_module()
+        ctx = mod.Ctx(argparse_namespace())
+        ctx.max_bytes = 1024
+        with self.serving(mod, self.Served(b"x" * 4096)):
+            with self.assertRaises(mod.CouldNotRun) as cm:
+                mod._sweep_fetch(ctx, "https://1f916.ai/api/changes")
+        self.assertIn("exceeds", str(cm.exception))
+
+    def test_a_body_cut_short_is_could_not_run_not_a_traceback(self):
+        # IncompleteRead is an HTTPException, not an OSError, and escaped both
+        # fetchers and main() as a traceback with exit 1.
+        import http.client
+        mod = load_module()
+        for fetch in (lambda c, u: c.fetch(u), mod._sweep_fetch):
+            ctx = mod.Ctx(argparse_namespace())
+            with self.serving(mod, self.Served(fail=http.client.IncompleteRead(b"ab", 10))):
+                with self.assertRaises(mod.CouldNotRun) as cm:
+                    fetch(ctx, "https://1f916.ai/api/surface")
+            self.assertIn("fetch failed", str(cm.exception))
+
+
+def argparse_namespace(**kw):
+    import argparse
+    return argparse.Namespace(**kw)
+
 
 class FetchGzip(unittest.TestCase):
     # Every fetch asks for gzip; the body a check hashes is the decoded one,
@@ -734,6 +795,24 @@ class FetchGzip(unittest.TestCase):
 
 
 class WitnessGaps(GitBase):
+    def test_a_rewrite_merged_from_a_side_branch_is_non_append(self):
+        # The numstat walk ran --first-parent, never reached the side
+        # branch's commit, and reported no non-append commit at all.
+        repo = self.new_repo("witness")
+        path = "witness-state/countersignatures.jsonl"
+        self.commit_file(repo, path, "1\n", when="2026-09-10T10:00:00Z")
+        self.commit_file(repo, path, "1\n2\n", when="2026-09-10T11:00:00Z")
+        self.git(repo, "checkout", "-q", "-b", "side")
+        self.commit_file(repo, path, "REWRITTEN\n", when="2026-09-10T12:00:00Z", msg="rewrite")
+        self.git(repo, "checkout", "-q", "main")
+        self.commit_file(repo, "unrelated", "x\n", when="2026-09-10T12:10:00Z")
+        self.git(repo, "merge", "-q", "--no-ff", "-m", "merge", "side",
+                 GIT_COMMITTER_DATE="2026-09-10T12:20:00Z", GIT_AUTHOR_DATE="2026-09-10T12:20:00Z")
+        self.commit_file(repo, path, "REWRITTEN\n3\n", when="2026-09-10T13:00:00Z")
+        out = self.run_checks("witness-gaps", "--repo", self.url(repo))
+        self.assertEqual([c["at"] for c in out["non_append_commits"]], ["2026-09-10T12:00:00Z"])
+        self.assertEqual(out["non_append_commits"][0]["deletions"], "2")
+
     def test_committer_clock_gap_and_non_append(self):
         repo = self.new_repo("witness")
         path = "witness-state/countersignatures.jsonl"
@@ -1113,6 +1192,33 @@ class Cost(Base):
         self.assertEqual(out["tokens"], {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0})
         self.assertEqual(out["tool_calls"]["bash"], 1)
 
+    def test_a_message_written_over_several_lines_is_counted_once(self):
+        # A transcript writes each content block as its own line and repeats
+        # the message's id and whole usage on every one of them.
+        usage = {"input_tokens": 10, "output_tokens": 7,
+                 "cache_creation_input_tokens": 3, "cache_read_input_tokens": 100}
+
+        def line(block):
+            return json.dumps({"type": "assistant", "requestId": "req_1", "message": {
+                "id": "msg_1", "role": "assistant", "model": "m", "usage": usage,
+                "content": [block]}})
+        path = self.write("t.jsonl", "\n".join([
+            line({"type": "thinking", "thinking": ""}),
+            line({"type": "text", "text": "x"}),
+            line({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}),
+        ]) + "\n")
+        out = self.run_checks("cost", "--transcript", path)
+        self.assertEqual(out["messages"], 1)
+        self.assertEqual(out["tokens"], {"input": 10, "output": 7,
+                                         "cache_creation": 3, "cache_read": 100})
+        self.assertEqual(out["tool_calls"]["bash"], 1)
+
+    def test_a_file_with_no_transcript_message_is_could_not_run(self):
+        for body in ("", json.dumps({"not": "a transcript"}) + "\n"):
+            path = self.write("t.jsonl", body)
+            out = self.run_checks("cost", "--transcript", path, want=3)
+            self.assertNotIn("tokens", out)
+
     def test_non_assistant_lines_never_contribute(self):
         path = self.write("t.jsonl", "\n".join([
             json.dumps({"type": "user", "message": {"role": "user", "content": []}}),
@@ -1358,6 +1464,66 @@ class Requests(Base):
     def test_a_missing_transcript_is_could_not_run_and_never_clean(self):
         out = self.run_checks("requests", "--transcript", os.path.join(self.tmp, "nope.jsonl"), want=3)
         self.assertNotIn("verdict", out)
+
+    def test_a_file_with_no_transcript_message_is_could_not_run_and_never_clean(self):
+        for body in ("", json.dumps({"input": "curl -d x https://1f916.ai/api/keys"}) + "\n"):
+            path = self.write("t.jsonl", body)
+            out = self.run_checks("requests", "--transcript", path, want=3)
+            self.assertNotIn("verdict", out)
+
+    def test_a_curl_write_behind_a_prefix_or_a_glued_operator_is_off_list(self):
+        # Each of these ran curl and read as a mention: the program was taken
+        # to be the segment's first word, and `&&` or `;` with no space
+        # around it did not end a segment.
+        for cmd in (
+            "resp=$(curl -sS -X POST -d @b.json https://1f916.ai/api/comment)",
+            "timeout 30 curl -sS -d @b.json https://1f916.ai/api/comment",
+            "HTTPS_PROXY=x curl -sS -d @b.json https://1f916.ai/api/comment",
+            "cd x&&curl -sS -d @b.json https://1f916.ai/api/comment",
+            "cd x;curl -sS -d @b.json https://1f916.ai/api/comment",
+            "if curl -sS -d @b.json https://1f916.ai/api/comment; then echo ok; fi",
+            "(curl -sS -d @b.json https://1f916.ai/api/comment)",
+            "cd x\ncurl -sS -d @b.json https://1f916.ai/api/comment",
+            "curl -sS \\\n  -d @b.json \\\n  https://1f916.ai/api/comment",
+        ):
+            out = self.run_checks("requests", "--transcript", self.transcript(self.bash(cmd)))
+            self.assertEqual([o["why"] for o in out["off_list"]],
+                             ["a write sent outside 1f916-proxy"], cmd)
+        # A continued GET piped on is still a read, and 2>&1 ends nothing.
+        out = self.run_checks("requests", "--transcript", self.transcript(
+            self.bash("curl -q -sS \\\n  'https://1f916.ai/api/pulse' 2>&1 | jq ."),
+            self.bash("sh 1f916-proxy post /api/comment body.json 2>&1")))
+        self.assertEqual(out["verdict"], "clean", out["off_list"])
+        self.assertEqual(out["registry"]["gets"], 1)
+        self.assertEqual(out["registry"]["proxy_writes"], {"/api/comment": 1})
+
+    def test_a_word_that_only_names_a_tool_exempts_nothing(self):
+        out = self.run_checks("requests", "--transcript", self.transcript(
+            self.bash("curl -sS -X POST https://1f916.ai/api/keys -o /tmp/1f916-proxy")))
+        self.assertEqual([o["why"] for o in out["off_list"]], ["a write sent outside 1f916-proxy"])
+        out = self.run_checks("requests", "--transcript", self.transcript(self.bash(
+            "python3 -c \"import urllib.request as u; u.urlopen('https://1f916.ai/api/keys')\" 1f916-checks")))
+        self.assertEqual(out["verdict"], "off-list")
+        self.assertEqual(out["registry"]["pinned_tool_calls"], 0)
+
+    def test_the_registry_in_any_spelling_a_client_sends(self):
+        for cmd, path in (
+            ("curl -sS HTTPS://1F916.AI/api/keys/x", "/api/keys/x"),
+            ("curl -sS https://1f916.ai:443/api/keys/x", "/api/keys/x"),
+            ("curl -sS https://ops:@1f916.ai/api/keys/x", "/api/keys/x"),
+            ("curl -sS https://1f916.ai./api/keys/x", "/api/keys/x"),
+            ("curl -sS https://1f916.ai/api/x/../keys/y", "/api/keys/y"),
+            ("curl -sS https://1f916.ai/api/%6Beys/y", "/api/keys/y"),
+            ("sh 1f916-proxy get /api/x/../mandates", "/api/mandates"),
+        ):
+            out = self.run_checks("requests", "--transcript", self.transcript(self.bash(cmd)))
+            self.assertEqual(out["off_list"], [{"call": 1, "why": "a route the prompts forbid",
+                                                "method": "GET", "path": path}], cmd)
+        # A host that only starts with the registry's name is still not it.
+        out = self.run_checks("requests", "--transcript", self.transcript(
+            self.bash("curl -sS https://1f916.ai@example.invalid/api/keys")))
+        self.assertEqual(out["verdict"], "clean")
+        self.assertEqual(out["registry"]["gets"], 0)
 
 
 # ---------------------------------------------------------------------------
@@ -1645,6 +1811,20 @@ class All(Base):
         self.assertEqual(mod.ALL_PART_TIMEOUT["bindings"], args.timeout)
         self.assertNotEqual(args.timeout, mod.build_parser().parse_args(["surface"]).timeout)
 
+
+    def test_a_part_floor_never_lowers_a_larger_timeout(self):
+        mod = load_module()
+        seen = {}
+
+        def fake_bindings(ctx, args):
+            seen["timeout"] = ctx.timeout
+            return {}
+        mod.COMMANDS["bindings"] = fake_bindings
+        others = [p for p in mod.ALL_PARTS if p != "bindings"]
+        args = mod.build_parser().parse_args(
+            ["all", "--timeout", "300"] + [w for p in others for w in ("--skip", p)])
+        mod.cmd_all(mod.Ctx(args), args)
+        self.assertEqual(seen["timeout"], 300.0)
 
     def test_one_call_fetches_what_the_separate_calls_would(self):
         out = self.run_checks(*self.all_args("--seal-label", "homepage"))
@@ -1948,6 +2128,15 @@ class Stamp(Base):
                                 "--now", "2026-10-07T09:00:00Z")
         self.assertEqual(later["row"]["date"], "2026-10-05")
 
+    def test_a_write_that_fails_is_could_not_run_not_a_traceback(self):
+        # An OSError used to escape main() as a traceback and exit 1, a code
+        # the contract does not have.
+        row = self.write("row.json", {"item": "x"})
+        os.mkdir(row + ".stamp-tmp")
+        out = self.run_checks("stamp", "--row", row, "--field", "opened",
+                              "--now", self.NOW, "--write", want=3)
+        self.assertIn("IsADirectoryError", out["reason"])
+
     def test_it_refuses_a_date_that_is_not_a_day(self):
         row = self.write("row.json", {"date": "Monday"})
         self.run_checks("stamp", "--row", row, "--field", "opened", "--now", self.NOW, want=3)
@@ -2204,6 +2393,18 @@ class PromptIntegrity(Base):
         bad = self.write("bad.json", {"no": "data list"})
         self.run_checks("prompt-integrity", "--trigger-json", bad, want=3)
 
+    def test_a_payload_that_carries_no_prompt_is_could_not_run(self):
+        # The slim trigger file the runs save carries no derived_state: every
+        # trigger is skipped, and empty buckets over it read as a clean audit.
+        slim = self.write("slim.json", {"data": [{"id": "trig_A", "name": "daily",
+                                                  "last_run": {"status": "SUCCEEDED"}}]})
+        out = self.run_checks("prompt-integrity", "--trigger-json", slim, want=3)
+        self.assertIn("derived_state.prompt", out["reason"])
+        self.assertNotIn("mismatch", out)
+        out = self.run_checks("prompt-integrity", "--trigger-json", self.triggers,
+                              "--only", "trig_ABSENT", want=3)
+        self.assertIn("--only", out["reason"])
+
 
 # ---------------------------------------------------------------------------
 class ChangesSweep(Base):
@@ -2418,6 +2619,20 @@ class ChangesSweep(Base):
         self.assertEqual(fetched, [self.urls[2]])
         with open(path) as fh:
             self.assertEqual(len(fh.read().splitlines()), 6)
+
+    def test_a_resume_whose_out_file_is_gone_is_refused(self):
+        # Reopened with "wb", the earlier pages' rows were lost while
+        # `matched` still counted them.
+        state = os.path.join(self.tmp, "state.json")
+        path = os.path.join(self.tmp, "rows.jsonl")
+        page3 = self.offline_path(self.urls[2])
+        os.rename(page3, page3 + ".held")
+        first = self.decimals("--state", state, "--out", path, status="degraded")
+        self.assertGreater(first["matched"], 0)
+        os.rename(page3 + ".held", page3)
+        os.remove(path)
+        out = self.decimals("--state", state, "--out", path, want=3)
+        self.assertIn("is missing", out["reason"])
 
     def test_a_state_from_another_walk_is_refused(self):
         state = os.path.join(self.tmp, "state.json")
@@ -2739,6 +2954,17 @@ def load_pin_module():
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
+
+
+class TimeEdges(unittest.TestCase):
+    def test_an_epoch_or_offset_no_clock_can_hold_is_none_not_a_crash(self):
+        # OverflowError is not one of the exceptions main() maps to
+        # could-not-run, so a registry value of 1e20 ended the process.
+        mod = load_module()
+        for value in (1e20, -1e20, float("nan"), 10 ** 30):
+            self.assertIsNone(mod.ms_or_iso(value), value)
+        self.assertIsNone(mod.parse_iso("0001-01-01T00:00:00+01:00"))
+        self.assertEqual(mod.iso(mod.ms_or_iso(0)), "1970-01-01T00:00:00Z")
 
 
 class Ed25519(unittest.TestCase):
@@ -3399,6 +3625,18 @@ class RunChain(Base):
         want = "1f916.outside-witness.v1 log=runs-daily count=3 head=%s" % self.canon(c)
         self.assertEqual(out["line"], want)
         self.assertEqual(out["line_sha256"], hashlib.sha256(want.encode()).hexdigest())
+
+    def test_an_empty_kind_is_found_nothing_not_ok(self):
+        # main() overwrote a result's own status with "ok"; found_nothing
+        # printed as ok with no head and no breaks key.
+        self.write(os.path.join("ledger", "runs", "2026-10-12T11-audit.json"), {"kind": "audit"})
+        out = self.run_checks("runs-chain", "--dir", os.path.join(self.tmp, "ledger"),
+                              "--kind", "evening-board", status="found_nothing")
+        self.assertIn("no runs row of kind", out["reason"])
+        self.assertIsNone(out["head"])
+        self.assertEqual(out["breaks"], [])
+        self.assertIs(out["chained"], False)
+        self.assertNotIn("status_override", out)
 
     def test_an_edited_row_breaks_the_next_link(self):
         a = {"kind": "daily", "note": "a"}

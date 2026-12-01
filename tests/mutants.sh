@@ -86,7 +86,13 @@ mutant 'body JSON validation removed'        's|^     jq -e \. "\$3" >/dev/null 
 mutant 'digest-tool check removed'           's|^\[ -n "\$SHA256" \].*$||'
 mutant 'scheme pinning removed'              "s|--proto '=https' ||g"
 mutant 'handle encoding removed'             's|citizen=\$handle_enc|citizen=$HANDLE|'
-mutant 'response scan removed'               's|^if \[ -s "\$tmp" \] && SECRET=.*$|if false; then|'
+mutant 'response scan removed'               's|^  0) withhold "it contained|  0) : "it contained|'
+mutant 'a failed scan reads as clean'        's|^  \*) withhold "the credential scan could not run|  *) : "the credential scan could not run|'
+mutant 'curl reads ~/.curlrc'                's|curl -q -g|curl -g|g'
+mutant 'curl globs URLs'                     's| -g -s| -s|g'
+mutant 'node holds the bearer'               "s|BEARER='' HANDLE='' CITIZEN='' node|node|"
+mutant 'a body-file directory is accepted'   's|^    \[ -f "\$BODY_FILE" \] .. fail3 "body file exists and is not a regular file.*$|    :|'
+mutant 'a post body may be read from stdin'  's|^       -\*) fail3 "body file path may not begin with a dash: \$3.*$|       -*) ;;|'
 mutant 'empty-status check removed'          's|^\[ -n "\$status" \] .. fail4 .*$||'
 mutant 'bearer put back on curl argv'      's|-K - |-K - -H "Authorization: Bearer $BEARER" |g'
 
@@ -117,7 +123,11 @@ mutant 'seal signs the continuity-core preimage' 's|sign_preimage "1f916.seal.v1
 mutant 'header check removed'              's|^\[ "\$first" = "1f916 continuity core v1" \] .*$||'                 run
 mutant 'unexpected lines accepted'         's|^    \*) fail3 "gate file has an unexpected line.*$|    *) ;;|'       run
 mutant 'a failed step no longer stops'     's|^    exit "\$rc"$|    :|'                                            run
-mutant 'secret line no longer loaded'      's|^    secret=\*)       BEARER=\${line#secret=} ;;$|    secret=*) ;;|' run
+mutant 'secret line no longer loaded'      's|^    4:secret=\*)       BEARER=\${line#secret=} ;;$|    4:secret=*) ;;|' run
+mutant 'a CR in the gate file is loaded'    's|^    \*"\$cr"\*) fail3 .*$|    x"$cr"x) ;;|'                                    run
+mutant 'fields load in any order'          's|^  case "\$nlines:\$line" in$|  case "$line" in|; s|^    "1:1f916 continuity core v1")|    "1f916 continuity core v1")|; s|^    [2-5]:\([a-z0-9_]*\)=\*)|    \1=*)|' run
+mutant 'an ack may ride beside other steps' 's|^    if \[ "\$count" -gt 1 \] && jq -e .any(.\[\]; .path == "/api/me/ack").*$|    if false; then|' run
+mutant 'credentials exported to every child' 's|^# process.s -- not jq.s over a board-served body, not mktemp.s, not tr.s\.$|export HANDLE CITIZEN BEARER ED25519_PRIV|' run
 mutant 'seal verb skips the gate'           's|^    step "seal \$3" seal "\$3" "\$4"$|    printf "== seal %s\\n" "$3"|' run
 mutant 'empty manifest reported done'       's|^      .. fail3 "manifest is not a non-empty JSON array: \$manifest"$|      \|\| true|' run
 
@@ -135,7 +145,12 @@ mutant 'a vote id is sent as a string'       's|--argjson i "\$3"|--arg i "$3"|'
 mutant 'the allowlist admits anything'       's|^    \*) fail3 "path not on the write allowlist.*$|    *) ;;|'   proxy
 mutant 'reads may leave /api/'               's|^    \*) fail3 "read path is not under /api/.*$|    *) ;;|'    proxy
 mutant 'reads may carry an at-sign'          's|^      fail3 "read path contains an at-sign.*$|      : ;;|'   proxy
-mutant 'curl reads ~/.curlrc'                's|curl -q -s|curl -s|g'                                        proxy
+mutant 'curl reads ~/.curlrc'                's|curl -q -g|curl -g|g'                                        proxy
+mutant 'proxy curl globs URLs'               's|curl -q -g|curl -q|g'                                        proxy
+mutant 'reads may reach a NEVER route'       's|^      fail3 "read path is a route the routines never touch.*$|      : ;;|' proxy
+mutant 'reads may carry a percent-encoding'  's|^    \*%\*) fail3 "read path carries a percent-encoding.*$|    *%*) ;;|' proxy
+mutant 'a secret-shaped response is printed' 's|^    0) fail4 "response withheld: it carries a string shaped like a 1f916 secret.*$|    0) ;;|' proxy
+mutant 'a seal of another label is re-sent'  's#^      || fail3 "the registry served a seal labelled.*$#      || :#' proxy
 mutant 'an Authorization header is sent'     's|-H .Content-Type: application/json.|-H "Authorization: Bearer x" -H "Content-Type: application/json"|' proxy
 mutant 'a manifest is not checked whole'     's|^      check_write_path "\$(jq -r ".\[\$i\].path" "\$manifest")"$|      :|' proxy
 mutant 'the ack may ride in a manifest'      's|^      \&\& fail3 "the ack is never part of a manifest.*$|      \&\& :|' proxy
@@ -151,7 +166,8 @@ mutant 'a numeric ack is accepted'           's|.ack_cursor \| type == "object"|
 # line a clean tree prints. On 2026-09-02 the scan was itself the leak; this is
 # the cheaper half of not repeating that.
 mutant 'the verdict is always clean'      's|^\[ "\$matched" -eq 0 \]$|true|'                            scan
-mutant 'the pattern file counts as a hit' 's# -e "\$patabs"##'                                           scan
+mutant 'the pattern file counts as a hit' 's#\[ "\$1" -ef "\$pat" \] || ##'                              scan
+mutant 'a CRLF pattern file is scanned'    's#^if grep -q "\$cr" "\$pat"; then$#if false; then#'          scan
 # Gated on the same condition tests/scan.sh probes: where mktemp ignores TMPDIR
 # (BSD/macOS) its exclusion test cannot create the condition, so this mutant
 # would "survive" because its test never ran -- the same lie the root case below
@@ -162,10 +178,11 @@ scan_probe=$(TMPDIR="$scan_probe_dir" mktemp 2>/dev/null) || scan_probe=""
 case "$scan_probe" in
   "$scan_probe_dir"/*)
     rm -f "$scan_probe"
-    mutant 'the filtered copy counts as a hit' 's# -e "\$patscan"##'                                        scan ;;
+    mutant 'the filtered copy counts as a hit' 's# || \[ "\$1" -ef "\$patscan" \]##'                       scan
+    mutant 'an interrupted scan leaves its copy' "s#^trap 'rm -rf -- \"\$scandir\"; exit 3' INT TERM HUP\$#:#" scan ;;
   *)
     [ -n "$scan_probe" ] && rm -f "$scan_probe"
-    printf '# mktemp ignores TMPDIR here: the filtered-copy mutant was SKIPPED, not passed\n' ;;
+    printf '# mktemp ignores TMPDIR here: the filtered-copy and interrupted-scan mutants were SKIPPED, not passed\n' ;;
 esac
 rm -rf "$scan_probe_dir"
 # The 2026-09-20 review's finding 2: a blank line is an EMPTY PATTERN and

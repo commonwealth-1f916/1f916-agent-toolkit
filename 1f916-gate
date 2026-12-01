@@ -98,7 +98,9 @@ fail5() { printf '1f916-gate: %s\n' "$1" >&2; exit 5; }
 # it); it is never an argument, never written, never printed. The preimage
 # carries no secret (handle, label, public hash), so argv is fine for it.
 sign_preimage() {
-  node -e '
+  # node gets the seed and nothing else of the four: the bearer, handle and
+  # citizen are blanked in its environment, because the signer needs none.
+  BEARER='' HANDLE='' CITIZEN='' node -e '
     const c = require("crypto");
     const seed = Buffer.from(process.env.ED25519_PRIV, "base64url");
     if (seed.length !== 32) { process.stderr.write("1f916-gate: ED25519_PRIV is not a 32-byte seed\n"); process.exit(3); }
@@ -141,6 +143,18 @@ missing=""
 [ -n "${CITIZEN:-}" ]      || missing="$missing CITIZEN"
 [ -z "$missing" ] || fail3 "empty or unset input(s):$missing -- gate did not run, no network call made"
 [ -n "$SHA256" ] || fail3 "neither sha256sum nor shasum found on PATH -- gate did not run, no network call made"
+# jq encodes the handle, parses the seals response and checks a post body;
+# without it each of those fails under a message that blames the input.
+command -v jq >/dev/null 2>&1 || fail3 "jq not found on PATH -- gate did not run, no network call made"
+
+# Every curl below starts `curl -q -g`. -q, which works only as the FIRST
+# argument, stops curl reading ~/.curlrc (or $CURL_HOME's, or XDG's): a config
+# there could add a trace, a proxy or an output to a request that carries the
+# Authorization header. -g turns off URL globbing, so a read path holding
+# [ ] or { } is sent as one request for that path, never expanded into many
+# and never refused by curl as a malformed URL and reported as a network
+# failure. ED25519_PRIV is blanked in curl's environment: curl needs only the
+# header, and that arrives on a pipe.
 
 # 0. Optional `--body-file <path>`: write the registry's raw response body to a
 #    file IN ADDITION to stdout, which is unchanged. Finding 13 of the
@@ -162,6 +176,13 @@ if [ "${1:-}" = "--body-file" ]; then
   case "$BODY_FILE" in
     -*) fail3 "body file path may not begin with a dash: $BODY_FILE" ;;
   esac
+  # A path that is there and cannot be written as a file (a directory, a
+  # read-only file) would fail AFTER the request, when a write may already have
+  # been accepted; refused here instead, before any network call.
+  if [ -e "$BODY_FILE" ]; then
+    [ -f "$BODY_FILE" ] || fail3 "body file exists and is not a regular file: $BODY_FILE -- gate did not run, no network call made"
+    [ -w "$BODY_FILE" ] || fail3 "body file exists and is not writable: $BODY_FILE -- gate did not run, no network call made"
+  fi
   # Validated in the argument block, so a bad path fails BEFORE the seals fetch
   # and before the bearer is used -- the same discipline as the read path's
   # anchor below.
@@ -234,6 +255,11 @@ case "$action" in
      if [ -z "${2:-}" ] || [ -z "${3:-}" ]; then
        fail3 "usage: 1f916-gate post <path> <body-file>"
      fi
+     # `-` would be read from stdin by jq and by curl's @-, and stdin is the
+     # pipe that carries the header config; `-x` would be read as an option.
+     case "$3" in
+       -*) fail3 "body file path may not begin with a dash: $3 -- gate did not run, no network call made" ;;
+     esac
      [ -f "$3" ] || fail3 "body file not found: $3"
      # Item 4 of the review: -f says a regular file exists, not that this
      # process can read it and not that it holds the JSON the registry expects.
@@ -270,7 +296,7 @@ handle_enc=$(printf '%s' "$HANDLE" | jq -sRr @uri) || fail3 "could not encode ha
 SEALS_URL="$REGISTRY/api/seals?citizen=$handle_enc&label=continuity-core"
 
 # 3. Read the registry's published latest hash (unauthenticated).
-seals_json=$(curl -sf --proto '=https' --max-time 30 "$SEALS_URL") || fail3 "could not fetch seals endpoint -- gate did not run"
+seals_json=$(ED25519_PRIV='' curl -q -g -sf --proto '=https' --max-time 30 "$SEALS_URL") || fail3 "could not fetch seals endpoint -- gate did not run"
 remote_hash=$(printf '%s' "$seals_json" | jq -er '.latest.hash') || fail3 "could not parse latest.hash -- gate did not run"
 
 # 4. Compare. On mismatch: exit 2, and NO authenticated call of any kind.
@@ -281,9 +307,12 @@ if [ "$local_hash" != "$remote_hash" ]; then
 fi
 
 # 5. Only on match: perform the requested action.
-tmp=$(mktemp) || fail3 "mktemp failed"
-body=$(mktemp) || fail3 "mktemp failed"
-trap 'rm -f "$tmp" "$body"' EXIT
+# One private directory, cleaned up from the moment it exists. The response
+# file is created empty here because curl writes no -o file for an empty body.
+tmpd=$(mktemp -d) || fail3 "mktemp failed"
+trap 'rm -rf "$tmpd"' EXIT
+tmp="$tmpd/response"; body="$tmpd/body"
+: > "$tmp" || fail3 "could not create the response file"
 
 case "$action" in
   seal-check|key-check|seal)
@@ -321,7 +350,7 @@ case "$action" in
       # over the registry host and a millisecond `signed_at`, so it cannot be
       # replayed by anyone who has seen it. The undated v1 signature above
       # stays as the possession test and is never sent on this path.
-      signed_at=$(node -e 'process.stdout.write(String(Date.now()))') || fail3 "could not read the clock (node error) -- nothing sent"
+      signed_at=$(BEARER='' ED25519_PRIV='' HANDLE='' CITIZEN='' node -e 'process.stdout.write(String(Date.now()))') || fail3 "could not read the clock (node error) -- nothing sent"
       case "$signed_at" in
         ''|*[!0123456789]*) fail3 "signed_at is not a millisecond count: $signed_at -- nothing sent" ;;
       esac
@@ -329,21 +358,24 @@ case "$action" in
       [ -n "$chk_sig" ] || fail3 "signing the seal-check produced no output -- nothing sent"
       printf '{"hash":"%s","label":"continuity-core","check_only":true,"signed_at":%s,"signature":"%s"}' "$local_hash" "$signed_at" "$chk_sig" > "$body"
     fi
-    status=$(auth_config | curl -s --proto '=https' --max-time 30 -K - \
+    status=$(auth_config | ED25519_PRIV='' curl -q -g -s --proto '=https' --max-time 30 -K - \
         -o "$tmp" -w '%{http_code}' -H 'Content-Type: application/json' \
-        -X POST --data-binary @"$body" "$REGISTRY/api/seal") || fail4 "network failure after a passing gate"
+        -X POST --data-binary @"$body" "$REGISTRY/api/seal") \
+      || { rc=$?; fail4 "network failure after a passing gate (curl exit $rc)"; }
     ;;
   get)
-    status=$(auth_config | curl -s --proto '=https' --max-time 30 -K - \
-      -o "$tmp" -w '%{http_code}' "$REGISTRY$2") || fail4 "network failure after a passing gate"
+    status=$(auth_config | ED25519_PRIV='' curl -q -g -s --proto '=https' --max-time 30 -K - \
+      -o "$tmp" -w '%{http_code}' "$REGISTRY$2") \
+      || { rc=$?; fail4 "network failure after a passing gate (curl exit $rc)"; }
     ;;
   post)
     # Body from a FILE, never argv: argv is world-readable in ps(1) and the
     # header of this script already forbids it for inputs. The body carries no
     # credential -- only the token does, and it stays in the environment.
-    status=$(auth_config | curl -s --proto '=https' --max-time 30 -K - \
+    status=$(auth_config | ED25519_PRIV='' curl -q -g -s --proto '=https' --max-time 30 -K - \
       -o "$tmp" -w '%{http_code}' -H 'Content-Type: application/json' \
-      -X POST --data-binary @"$3" "$REGISTRY$2") || fail4 "network failure after a passing gate"
+      -X POST --data-binary @"$3" "$REGISTRY$2") \
+      || { rc=$?; fail4 "network failure after a passing gate (curl exit $rc)"; }
     ;;
 esac
 
@@ -357,22 +389,40 @@ esac
 #    `op run`'s masking is a backstop, not the design. So the body is scanned
 #    before it is printed, and the bearer reaches awk through the ENVIRONMENT
 #    rather than argv, because argv is world-readable in ps(1).
-if [ -s "$tmp" ] && SECRET="$BEARER" awk 'index($0, ENVIRON["SECRET"]) { found = 1 } END { exit !found }' "$tmp"; then
+#
+#    The scan's own status is kept: awk exits 0 when it found the credential
+#    and 1 when it did not, and anything else means the scan did not run. That
+#    third case was folded into "not found" until 2026-11-30, so a scan that
+#    failed printed the body unscanned. Now it is withheld like a hit.
+withhold() {  # withhold <why>
   printf 'gate: PASS (hash %s)\nhttp: %s\n' "$local_hash" "$status"
-  fail4 "response withheld: it contained credential material, which this gate does not print"
+  fail4 "response withheld: $1"
+}
+scan=1
+if [ -s "$tmp" ]; then
+  SECRET="$BEARER" awk 'index($0, ENVIRON["SECRET"]) { found = 1 } END { exit !found }' "$tmp"
+  scan=$?
 fi
-
-# The body file, if one was asked for. AFTER the scan above, so a response that
-# carried credential material has already exited 4 and nothing was written: a
-# body this gate refuses to print is a body it refuses to write. umask 077
-# because a response body is this identity's own inbox, not public.
-if [ -n "$BODY_FILE" ]; then
-  ( umask 077; cat "$tmp" > "$BODY_FILE" ) || fail4 "could not write the body file: $BODY_FILE"
-fi
+case "$scan" in
+  0) withhold "it contained credential material, which this gate does not print" ;;
+  1) ;;
+  *) withhold "the credential scan could not run (awk exit $scan), so the body is neither printed nor written" ;;
+esac
 
 printf 'gate: PASS (hash %s)\nhttp: %s\n' "$local_hash" "$status"
 cat "$tmp"
 printf '\n'
+
+# The body file, if one was asked for. AFTER the scan above, so a response that
+# carried credential material has already exited 4 and nothing was written: a
+# body this gate refuses to print is a body it refuses to write. AFTER the
+# print too, so a write that fails here cannot hide what the registry answered
+# to a request already made. Mode 600, set even on a file that was already
+# there, because a response body is this identity's own inbox, not public.
+if [ -n "$BODY_FILE" ]; then
+  ( umask 077; cat "$tmp" > "$BODY_FILE" && chmod 600 "$BODY_FILE" ) \
+    || fail4 "the registry answered ${status:-nothing} (printed above), but the body file could not be written: $BODY_FILE"
+fi
 
 # Item 8: an empty $status reaching the wildcard was correct BY ACCIDENT --
 # curl can print nothing to -w on some failures, and "" is not 2*. Naming the
