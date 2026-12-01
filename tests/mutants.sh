@@ -166,7 +166,8 @@ mutant 'a numeric ack is accepted'           's|.ack_cursor \| type == "object"|
 # line a clean tree prints. On 2026-09-02 the scan was itself the leak; this is
 # the cheaper half of not repeating that.
 mutant 'the verdict is always clean'      's|^\[ "\$matched" -eq 0 \]$|true|'                            scan
-mutant 'the pattern file counts as a hit' 's# -e "\$patabs"##'                                           scan
+mutant 'the pattern file counts as a hit' 's#\[ "\$1" -ef "\$pat" \] || ##'                              scan
+mutant 'a CRLF pattern file is scanned'    's#^if grep -q "\$cr" "\$pat"; then$#if false; then#'          scan
 # Gated on the same condition tests/scan.sh probes: where mktemp ignores TMPDIR
 # (BSD/macOS) its exclusion test cannot create the condition, so this mutant
 # would "survive" because its test never ran -- the same lie the root case below
@@ -177,10 +178,11 @@ scan_probe=$(TMPDIR="$scan_probe_dir" mktemp 2>/dev/null) || scan_probe=""
 case "$scan_probe" in
   "$scan_probe_dir"/*)
     rm -f "$scan_probe"
-    mutant 'the filtered copy counts as a hit' 's# -e "\$patscan"##'                                        scan ;;
+    mutant 'the filtered copy counts as a hit' 's# || \[ "\$1" -ef "\$patscan" \]##'                       scan
+    mutant 'an interrupted scan leaves its copy' "s#^trap 'rm -rf -- \"\$scandir\"; exit 3' INT TERM HUP\$#:#" scan ;;
   *)
     [ -n "$scan_probe" ] && rm -f "$scan_probe"
-    printf '# mktemp ignores TMPDIR here: the filtered-copy mutant was SKIPPED, not passed\n' ;;
+    printf '# mktemp ignores TMPDIR here: the filtered-copy and interrupted-scan mutants were SKIPPED, not passed\n' ;;
 esac
 rm -rf "$scan_probe_dir"
 # The 2026-09-20 review's finding 2: a blank line is an EMPTY PATTERN and

@@ -46,7 +46,15 @@ if ! grep -q '[^[:space:]]' "$pat"; then
   printf '1f916-scan: pattern file has no pattern in it: %s\n' "$pat" >&2
   exit 3
 fi
-patabs=$(CDPATH='' cd -- "$(dirname -- "$pat")" && pwd)/$(basename -- "$pat")
+# A carriage return is never part of a one-line secret: it is a pattern file
+# written with CRLF endings, and "secret\r" matches no copy of the secret, so
+# the scan would report clean over files that hold it. Refused, never stripped,
+# because a pattern this tool rewrote is not the one the caller wrote.
+cr=$(printf '\r')
+if grep -q "$cr" "$pat"; then
+  printf '1f916-scan: pattern file has a carriage return in it (CRLF line endings?): %s\n' "$pat" >&2
+  exit 3
+fi
 
 # A BLANK LINE IS AN EMPTY PATTERN, and grep -F -f matches every line of every
 # file against one. Line 16 of this header has claimed since the tool was
@@ -58,11 +66,23 @@ patabs=$(CDPATH='' cd -- "$(dirname -- "$pat")" && pwd)/$(basename -- "$pat")
 # fails loud rather than silent, which is the right direction, but it is a
 # verdict the run cannot use on the one step whose exit status the brief makes
 # load-bearing. So the patterns are filtered into a copy and grep reads the
-# copy. The copy holds the secret, so it is mode 600 before anything is written
-# to it, it is excluded from the hits like the pattern file itself, and the
-# existing EXIT trap removes it. Found by the 2026-09-20 review, finding 2.
-patscan=$(mktemp) || exit 3
-chmod 600 "$patscan" || { rm -f "$patscan"; exit 3; }
+# copy. The copy holds the secret, so it is created in a private directory
+# before anything is written to it, it is excluded from the hits like the
+# pattern file itself, and the traps below remove it. Found by the 2026-09-20
+# review, finding 2.
+# One private directory (mode 700 from mktemp -d) holds the filtered copy and
+# the two working files, and is removed however this ends. The copy holds the
+# secret. An EXIT trap alone does not run when the shell is killed by a signal
+# -- a tool timeout's TERM, a ^C -- and an interrupted scan would leave a copy
+# of the very secret it was looking for in /tmp. INT, TERM and HUP clean up and
+# exit 3 (the scan did not finish, so there is no verdict); only KILL cannot be
+# caught. The traps are set only once the directory exists, so the cleanup
+# never runs with an empty name.
+scandir=$(mktemp -d) || exit 3
+trap 'rm -rf -- "$scandir"' EXIT
+trap 'rm -rf -- "$scandir"; exit 3' INT TERM HUP
+patscan="$scandir/patterns"; tmp_err="$scandir/errors"; tmp_hits="$scandir/hits"
+( umask 077; : > "$patscan" ) || exit 3
 # This cannot be the "no pattern in it" case -- the check above already
 # established a non-blank line -- so a failure here is grep itself failing, and
 # it gets its OWN message. Two refusals that print the same sentence are two
@@ -70,7 +90,7 @@ chmod 600 "$patscan" || { rm -f "$patscan"; exit 3; }
 # killable by tests/mutants.sh the first time this filter was written.
 if ! grep -v '^[[:space:]]*$' "$pat" > "$patscan"; then
   printf '1f916-scan: could not filter blank lines out of the pattern file: %s\n' "$pat" >&2
-  rm -f "$patscan"; exit 3
+  exit 3
 fi
 
 if [ $# -eq 0 ]; then
@@ -83,16 +103,25 @@ fi
 # as "Binary file matches" and then miscounted. Errors (permission denied,
 # vanished files) are counted, not hidden.
 n=0; matched=0; unreadable=0
-tmp_err=$(mktemp) || { rm -f "$patscan"; exit 3; }
-tmp_hits=$(mktemp) || { rm -f "$patscan" "$tmp_err"; exit 3; }
-trap 'rm -f "$patscan" "$tmp_err" "$tmp_hits"' EXIT
+: > "$tmp_err" || exit 3
+: > "$tmp_hits" || exit 3
+
+# is_own_file PATH -- the pattern file or its filtered copy, by FILE, not by
+# spelling. A path scanned as `.`, `/tmp/` or through a symlink names the same
+# file another way, and a string comparison then reported the pattern file (or
+# the copy) as a hit of its own.
+is_own_file() {
+  [ "$1" -ef "$pat" ] || [ "$1" -ef "$patscan" ]
+}
 
 for p in "$@"; do
   n=$((n+1))
   if [ ! -e "$p" ]; then
     unreadable=$((unreadable+1)); continue
   fi
-  grep -rlaF -f "$patscan" -- "$p" 2>>"$tmp_err" | grep -Fxv -e "$patabs" -e "$patscan" >>"$tmp_hits" || true
+  grep -rlaF -f "$patscan" -- "$p" 2>>"$tmp_err" | while IFS= read -r hit; do
+    is_own_file "$hit" || printf '%s\n' "$hit"
+  done >>"$tmp_hits"
 done
 
 if [ -s "$tmp_err" ]; then

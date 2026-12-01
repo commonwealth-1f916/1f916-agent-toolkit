@@ -24,7 +24,9 @@ sorted ids joined by newlines, so a row can name what was marked without
 listing it.
 
 Exit 0 when every id asked for was marked (zero ids included), 3 when a call
-could not run, 2 on bad arguments.
+could not run, 2 on bad arguments; the JSON line is printed in every case,
+with the reason in could_not_run. --backlog-up-to may not be later than now:
+a clear dated in the future would mark notifications no run has seen.
 """
 import argparse
 import hashlib
@@ -32,7 +34,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 from colony_sdk import ColonyClient
 
@@ -48,7 +50,11 @@ NOTE_ID = re.compile(r"[0-9a-fA-F-]{8,64}")
 
 
 def parse_time(s):
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    """ISO-8601 -> an aware datetime, a time with no zone read as UTC, as
+    colony_inbox.py reads it. A naive --backlog-up-to against the API's aware
+    times was a TypeError that aborted the whole clear."""
+    t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
 def items_of(r, *keys):
@@ -126,12 +132,18 @@ def main():
     try:
         ids = from_summary(a.summary) if a.summary else None
         up_to = parse_time(a.backlog_up_to) if a.backlog_up_to else None
+        if up_to is not None and up_to > datetime.now(timezone.utc):
+            raise ValueError("--backlog-up-to is later than now; nothing a run has not seen is marked")
     except (OSError, ValueError) as e:
         print("bad input: %s" % e, file=sys.stderr)
+        out["could_not_run"].append("bad input: %s" % type(e).__name__)
+        print(json.dumps(out, sort_keys=True))
         return 2
     key = os.environ.get("COLONY_API_KEY", "")
     if not key:
         print("COLONY_API_KEY is empty or unset", file=sys.stderr)
+        out["could_not_run"].append("COLONY_API_KEY is empty or unset")
+        print(json.dumps(out, sort_keys=True))
         return 3
     c = ColonyClient(key, base_url=BASE, cache_token=False)
     if ids is None:

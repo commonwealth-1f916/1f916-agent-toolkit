@@ -169,5 +169,61 @@ printf 'abc\n' >"$WORK/clean/abc.txt"
 out=$(sh "$SCAN" "$WORK/pat3.txt" "$WORK/clean" 2>&1); rc=$?
 if [ "$rc" -eq 0 ]; then ok "patterns are fixed strings, not regexes"; else nok "fixed strings" "rc=$rc out=$out"; fi
 
+# ---------------------------------------------------------- the 2026-11-30 review
+# 9. the pattern file is excluded as a FILE, however its directory is spelled:
+#    scanned as `.`, with a trailing slash, or through a symlink, a string
+#    comparison reported the pattern file as a hit of its own.
+mkdir -p "$WORK/own"
+printf '%s\n' "$DUMMY" >"$WORK/own/pat.txt"
+ln -s "$WORK/own" "$WORK/own-link"
+out=$(cd "$WORK/own" && sh "$SCAN" pat.txt . 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then ok "the pattern file scanned as . is not a hit"; else nok "pattern file via ." "rc=$rc out=$out"; fi
+out=$(sh "$SCAN" "$WORK/own/pat.txt" "$WORK/own/" "$WORK/own-link/" 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then ok "nor through a trailing slash or a symlink"; else nok "pattern file via / or link" "rc=$rc out=$out"; fi
+printf 'secret=%s\n' "$DUMMY" >"$WORK/own/leak.env"
+out=$(cd "$WORK/own" && sh "$SCAN" pat.txt . 2>&1); rc=$?
+if [ "$rc" -eq 1 ] && [ "$(printf '%s\n' "$out" | grep -c 'leak.env')" = 1 ]; then ok "while a real copy beside it is still found"
+else nok "a real copy beside the pattern file" "rc=$rc out=$out"; fi
+
+# 10. a pattern file with CRLF endings would look for "secret\r" and find no copy:
+#     refused, not answered clean.
+printf '%s\r\n' "$DUMMY" >"$WORK/pat-crlf.txt"
+out=$(sh "$SCAN" "$WORK/pat-crlf.txt" "$WORK/tree" 2>&1); rc=$?
+if [ "$rc" -eq 3 ] && printf '%s\n' "$out" | grep -q 'carriage return'; then ok "a CRLF pattern file is refused (exit 3), not answered clean"
+else nok "CRLF pattern file" "rc=$rc out=$out"; fi
+
+# 11. an interrupted scan leaves no copy of the secret behind: TERM arrives
+#     while grep is still reading, and the private directory must be gone.
+#     A grep that pauses before it reads makes the window certain.
+mkdir -p "$WORK/slowbin" "$WORK/tmpdir"
+# Where mktemp ignores TMPDIR (BSD/macOS) the scan's directory is made
+# elsewhere and this test cannot see it: skipped and said so, never passed.
+probe=$(TMPDIR="$WORK/tmpdir" mktemp -d 2>/dev/null) || probe=""
+case "$probe" in
+  "$WORK/tmpdir"/*) rmdir "$probe"; tmpdir_ok=1 ;;
+  *) [ -n "$probe" ] && rmdir "$probe"; tmpdir_ok=0 ;;
+esac
+REALGREP=$(command -v grep)
+cat >"$WORK/slowbin/grep" <<EOF
+#!/bin/sh
+case " \$* " in *" -rlaF "*) sleep 2 ;; esac
+exec "$REALGREP" "\$@"
+EOF
+chmod +x "$WORK/slowbin/grep"
+if [ "$tmpdir_ok" = 1 ]; then
+  PATH="$WORK/slowbin:$PATH" TMPDIR="$WORK/tmpdir" sh "$SCAN" "$WORK/pat.txt" "$WORK/tree" >/dev/null 2>&1 &
+  pid=$!
+  sleep 1
+  kill -TERM "$pid" 2>/dev/null
+  wait "$pid"; rc=$?
+  left=$(find "$WORK/tmpdir" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$left" = 0 ]; then ok "an interrupted scan leaves no copy of the pattern in TMPDIR"
+  else nok "an interrupted scan left files behind" "rc=$rc left=$left: $(find "$WORK/tmpdir" -mindepth 1)"; fi
+  if grep -rqF "$DUMMY" "$WORK/tmpdir" 2>/dev/null; then nok "the secret is still in TMPDIR after the interrupt"
+  else ok "and the secret is nowhere in TMPDIR after it"; fi
+else
+  printf '# mktemp ignores TMPDIR here: the interrupted-scan test was SKIPPED, not passed\n'
+fi
+
 printf '# scan tests: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
