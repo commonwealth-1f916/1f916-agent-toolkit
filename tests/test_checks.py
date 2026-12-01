@@ -277,6 +277,21 @@ class Witness(Base):
         self.assertEqual(out["refused_new"], 0)
         self.assertEqual(out["refused_new_scope"], "since_prior_n")
 
+    def test_newest_tree_size_per_log_from_countersigned_lines(self):
+        # W49 line 5: the daily's witness_push compares the registry's push
+        # with our newest published tree_size per log, from this one fetch.
+        objs = [json.loads(l) for l in self.lines]
+        want = {}
+        for o in objs:
+            want[o["log"]] = o["tree_size"]
+        refused = dict(objs[-1], status="refused-consistency-failure", tree_size=999999999)
+        body = self.body + (json.dumps(refused) + "\n").encode("utf-8")
+        self.serve(WITNESS_URL, body)
+        out = self.run_checks("witness", "--url", WITNESS_URL, "--now", "2026-09-17T00:00:00Z")
+        self.assertEqual(out["newest_tree_size_by_log"], want)
+        self.assertEqual(sorted(want), ["identity_events", "ledger"])
+        self.assertNotIn(999999999, out["newest_tree_size_by_log"].values())
+
     def test_modified_early_line_flips_prefix_match(self):
         tampered = list(self.lines)
         tampered[2] = tampered[2].replace(b'"countersigned"', b'"countersigneD"')
@@ -1050,6 +1065,27 @@ class Ledger(Base):
         out = self.run_checks("tally", "--dir", d, "--collection", "runs", "--field", "classifier_refusals",
                               "--since", "2026-09-10")
         self.assertEqual((out["sum"], out["rows"]), (2, 3))
+
+    def test_tally_date_field_fallback_counts_sitting_rows(self):
+        # W49 line 8: sitting rows carry `date`, not `window`, so a tally on
+        # `window` alone never saw the 2026-11-23 sitting's refusal.
+        d = os.path.join(self.tmp, "db")
+        self.write("db/runs/daily.json", {"classifier_refusals": 0, "window": "2026-11-24T12:09Z..12:2xZ"})
+        self.write("db/runs/colony.json", {"classifier_refusals": 0, "window": "2026-11-24 colony read (since x)"})
+        self.write("db/runs/sit.json", {"classifier_refusals": 1, "date": "2026-11-23"})
+        self.write("db/runs/old.json", {"classifier_refusals": 4, "date": "2026-11-22"})
+        self.write("db/runs/both.json", {"classifier_refusals": 0, "window": "2026-11-20 x", "date": "2026-11-24"})
+        args = ("tally", "--dir", d, "--collection", "runs", "--field", "classifier_refusals",
+                "--since", "2026-11-23T11:05:56Z")
+        out = self.run_checks(*(args + ("--date-field", "window")))
+        self.assertEqual((out["sum"], out["rows"], out["rows_undated"]), (0, 2, 2))
+        out = self.run_checks(*(args + ("--date-field", "window", "--date-field", "date")))
+        # the sitting dated the cut-off day counts; the day before does not;
+        # a row the first field dates is judged by it alone
+        self.assertEqual((out["sum"], out["rows"], out["rows_undated"]), (1, 3, 0))
+        self.assertEqual(out["nonzero_ids"], ["sit"])
+        self.assertEqual(out["rows_by_date_field"], {"window": 2, "date": 1})
+        self.assertEqual(out["date_fields"], ["window", "date"])
 
     def test_queue_age(self):
         d = os.path.join(self.tmp, "db")

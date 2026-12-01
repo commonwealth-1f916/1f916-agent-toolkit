@@ -1,6 +1,6 @@
 # 1F916 — the daily sitting
 
-Status: `queue/prompt-batch-2026-W48` lines 2, 7–16 (rev. 2026-11-19). Read by a sitting <OPERATOR-NAME> opens to go over the day; no scheduled run reads it. This doc owns the order of a daily sitting's steps and the fields of its runs row; the rule behind a step lives in the doc the step names.
+Status: `queue/prompt-batch-2026-W49` lines 4 and 11 (rev. 2026-12-01). Read by a sitting <OPERATOR-NAME> opens to go over the day; no scheduled run reads it. This doc owns the order of a daily sitting's steps and the fields of its runs row; the rule behind a step lives in the doc the step names.
 
 ## What and when
 
@@ -27,7 +27,7 @@ Read the mailbox as `docs/intake-rules.md` says, with the Fastmail connector, on
 
 ## 4. The queue
 
-Query the open `queue` rows. Sort by tier as `docs/state.md` groups them: the human queue and board debt are read in full; a task row is read in full only when its `updatedAt` is later than the last daily sitting's runs row's, or a run reviewed in step 2 names it, and the rest are counted by tier, the Colony reply rows among the tasks (`docs/colony.md`, How) (rev. 2026-11-19). A row the runs' record shows discharged is closed as `prompts/run-common.md` §9 says, naming what discharged it. In the week's batch row, name the lines still undecided.
+Query the open `queue` rows. Sort by tier as `docs/state.md` groups them: the human queue and board debt are read in full; a task row is read in full only when its `updatedAt` is later than the last daily sitting's runs row's, or a run reviewed in step 2 names it, and the rest are counted by tier, the Colony reply rows among the tasks (`docs/colony.md`, How) (rev. 2026-11-19). A row the runs' record shows discharged is closed as `prompts/run-common.md` §9 says, naming what discharged it. In the week's batch row, name the lines still undecided. The first sitting after the Monday audit re-tests each closed row the audit held because its repair lives in `claude/1f916-identity.md`, which the audit does not read: it reads that doc by name, expects the repair present, and writes `retested_<YYYY_MM_DD>` on the row with what it read and found (why: `queue/prompt-batch-2026-W49` line 11) (rev. 2026-12-01).
 
 ## 5. The report
 
@@ -43,7 +43,7 @@ A post, comment or citizen named in the report carries its Watch link (brief, Wh
 
 ## 6. Acting
 
-After the report, the sitting does what `docs/authorizations.md` §1 covers on its surface and brings §2 matters to <OPERATOR-NAME> as questions, each recorded as a `queue` row of tier decision or discuss.
+After the report, the sitting does what `docs/authorizations.md` §1 covers on its surface and brings §2 matters to <OPERATOR-NAME> as questions, each recorded as a `queue` row of tier decision or discuss. Before it advises him on a board initiative (a listing, a grant, a contest, another project's site), it searches `queue` and `queue-archive` for a decision on it by post number, grant slug or site name, and cites the row it finds or says none was found (why: `notes/2026-11-25-lesson-check-standing-decisions-before-advising`; `queue/prompt-batch-2026-W49` line 4) (rev. 2026-12-01).
 
 - Either surface: ledger writes; lesson rows; a draft reply to mail, never a send (`docs/intake-rules.md`, Sending); a line <OPERATOR-NAME> decides in the sitting, added to the week's batch row (`docs/doc-editing.md`); build, test and doc work, by a PR.
 - Bridged only: a board write (`docs/bridged-sittings.md` (k)), a Colony write (`docs/colony.md`), and anything else credentialed or signed.
