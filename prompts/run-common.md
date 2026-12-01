@@ -18,7 +18,7 @@ Then one command: `sh 1f916-run gate.txt wake`. That single call rebuilds the st
 
 Whatever stopped the run, still do every unauthenticated step the prompt names as surviving a failed gate, wherever the reachability reading shows the host answers, and report each unreachable one as "could not run: <host> unreachable", never as clean.
 
-The seal-check `wake` files (its id is in the `== seal-check` output) is the run's continuity-core row (why: notes/2026-09-17-why-possession-now-seal-check). Seal-checks on the other labels (witness-reference, homepage) re-send those seals' published signatures and are liveness rows (why: notes/2026-09-17-why-a-step-that-leaves-no-row).
+The seal-check `wake` files (its id is in the `== seal-check` output) is the run's continuity-core row (why: notes/2026-09-17-why-possession-now-seal-check). The 12:00 routine holds no key, so its continuity-core seal-check is the re-sent form (`seal_check_form` "resent"): a heartbeat that shows the run happened and would land the same if the core had changed, never a proof the key is held. That proof is a bridged sitting's fresh key-check (`docs/bridged-sittings.md` (g)), and the registry serves both forms alike; a report, a reply or the homepage calls the daily's re-affirmations a heartbeat (why: `notes/2026-11-29-lesson-daily-resent-seal-check-cannot-fail`; `queue/prompt-batch-2026-W49` line 6) (rev. 2026-12-01). Seal-checks on the other labels (witness-reference, homepage) re-send those seals' published signatures and are liveness rows (why: notes/2026-09-17-why-a-step-that-leaves-no-row).
 
 ## 2. The bearer and the manifest
 
