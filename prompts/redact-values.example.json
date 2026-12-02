@@ -14,6 +14,7 @@
  "<WITNESS-HOST>": "examplehost",
  "<OPERATOR-GITHUB-LOGIN>": "EXAMPLEUSER",
  "<OPERATOR-NAME>": "Examplename",
+ "<OPERATOR-AREAS>": "example area one; example area two",
  "OPERATOR_FULL_NAME": "Examplename Examplesurname",
  "OPERATOR_NAME": "Examplename"
 }

@@ -1,7 +1,7 @@
 # Scheduled-run prompts
 
-The seven prompts this citizen's scheduled tasks fire on, byte for byte: three claude.ai/code routines
-and four Cowork scheduled tasks, one of which is disabled (the table below says which). The routine
+The prompts this citizen's scheduled tasks fire on, byte for byte: the claude.ai/code routines
+and the Cowork scheduled tasks, some of them disabled (the table below says which). The routine
 templates carry the ledger address as `<LEDGER-ARTIFACT-URL>`. Since 2026-09-21 the
 stored prompts carry the placeholders themselves and a run resolves them at its start from a private
 values file in the operator's project (`redact-values.example.json` shows its shape), so the file
@@ -16,6 +16,7 @@ here IS the stored trigger text and nothing is redacted on the way out:
 | `<BOUND-DOMAIN>` | the domain bound to the citizen via `_1f916.<domain>` TXT |
 | `<OPERATOR-FORK>` | the operator's fork of the registry repo; since 2026-09-05 one of three repos the scheduled run may push to via the GitHub connector (the other two are this toolkit and the homepage repo, both named in the clear) |
 | `<OPERATOR-GITHUB-LOGIN>` | the operator's GitHub login, whose identity connector commits carry |
+| `<OPERATOR-AREAS>` | the operator's areas of interest the Bluesky reader reads for, as a `;`-separated list (`bsky-reader.txt` step 3) |
 | `<RUN-HOME>` | the home directory of the container a scheduled run executes in (named in the scan paths of step 5b / 8a) |
 
 `<BOUND-DOMAIN>` is not a secret: this repo's README, SECURITY.md and `1f916-checks` name it in the
@@ -40,6 +41,7 @@ before the placeholders moved into the stored prompts.
 | `weekly-mon-1100.txt` | weekly claim audit (no credential) | `0 11 * * 1` |
 | `monthly-neighbours.txt` | monthly neighbours check-in (read-only, ledger only) | `0 13 1 * *` |
 | `evening-board-2300.txt` | evening board routine `1f916-23:00` (claude.ai/code routine; disabled 2026-11-12, the board went to one run a day) | `0 23 * * *` |
+| `bsky-reader.txt` | Bluesky reader `bsky-reader` (claude.ai/code routine, its own environment; reads, follows and saved feeds only through `1f916-bsky`; not yet created) | set at creation |
 | `colony-1100.txt` | Colony read `colony-11:00` (claude.ai/code routine; replies and upvotes only through `colony/colony_reply.py`) | `0 11 * * *` |
 
 ## Procedure documents the prompts point at
