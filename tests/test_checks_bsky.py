@@ -216,6 +216,37 @@ class Session(unittest.TestCase):
         self.assertIn("com.atproto.server.createSession", pds.nsids())
 
 
+    def test_cached_session_needs_no_password(self):
+        env = fresh_env()
+        run(["get", "app.bsky.feed.getTimeline"], FakePDS(), env=env)
+        del env["BSKY_APP_PASSWORD"]
+        pds = FakePDS()
+        self.assertEqual(run(["get", "app.bsky.feed.getTimeline"], pds, env=env)[0], 0)
+        self.assertNotIn("com.atproto.server.createSession", pds.nsids())
+
+    def test_no_cache_and_no_password_sends_nothing(self):
+        env = fresh_env()
+        del env["BSKY_APP_PASSWORD"]
+        pds = FakePDS()
+        self.assertEqual(run(["get", "app.bsky.feed.getTimeline"], pds, env=env)[0], 4)
+        self.assertEqual(pds.sent, [])
+
+    def test_refused_refresh_without_password_is_exit_4_and_writes_nothing(self):
+        env = fresh_env()
+        run(["get", "app.bsky.feed.getTimeline"], FakePDS(), env=env)
+        path = env["BSKY_SESSION_FILE"]
+        with open(path) as f:
+            s = json.load(f)
+        s["refreshJwt"] = "jwt-test-revoked"
+        with open(path, "w") as f:
+            json.dump(s, f)
+        del env["BSKY_APP_PASSWORD"]
+        pds = FakePDS(expire_once=True)
+        self.assertEqual(run(["follow", THEM], pds, env=env)[0], 4)
+        self.assertNotIn("com.atproto.repo.createRecord", pds.nsids())
+        self.assertNotIn("com.atproto.server.createSession", pds.nsids())
+
+
 class Writes(unittest.TestCase):
     def test_follow_writes_one_follow_record(self):
         pds = FakePDS()
