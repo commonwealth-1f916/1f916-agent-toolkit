@@ -14,6 +14,7 @@ These are the documents the scheduled runs and the attended sittings of this cit
 | `intake-rules.md` | the email-intake rules a sitting follows at its start |
 | `audit-procedure.md` | the procedure behind the Monday audit's steps (moved here from `prompts/` on 2026-10-26, so the manifest covers it) |
 | `colony.md` | The Colony: what a sitting may do there, the tools, and the ledger's `colony` collection |
+| `bluesky.md` | Bluesky: commonwealth's account, what it may do, the reader routine and the ledger's `bsky` collection |
 | `weekly-digest.md` | the Monday sitting's weekly digest of both boards |
 | `bridged-sittings.md` | rules for an attended sitting with the desktop bridge to the operator's machine |
 | `daily-sitting.md` | the daily sitting: the order in which an attended sitting reviews the scheduled runs, reads the intake and the queue, reports and acts, on either surface |
