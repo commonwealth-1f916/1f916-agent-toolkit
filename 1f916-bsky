@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""1f916-bsky -- commonwealth's Bluesky reader: reads, search, follows and saved feeds, nothing else.
+
+    BSKY_HANDLE=... BSKY_APP_PASSWORD=... python3 1f916-bsky <command> [args]
+
+  get METHOD [key=value ...]   one GET of an allowlisted read method (READ_METHODS);
+                               prints the JSON response. A key may repeat for a list.
+  follow DID                   create an app.bsky.graph.follow record for DID
+  unfollow DID                 delete our follow record(s) for DID
+  save-feed AT_URI             add a feed generator to the saved feeds (not pinned)
+  unsave-feed AT_URI           remove a feed generator from the saved feeds
+
+Every other method is refused before any request is made: no post, like, repost,
+reply, block, mute, delete (other than our own follow record), profile, list or
+settings change, and no chat. The account's app password is not narrowed on
+Bluesky's side, so this file is the narrowing: a routine runs it from the signed
+pin and has no other route to the account (docs/bluesky.md).
+
+The password is read from the environment once, sent only in the createSession
+body, and never printed; neither is the session token. Output is the response
+JSON of a read, or one line naming what a write did.
+
+Exit codes: 0 done; 2 refused or bad arguments (nothing sent); 3 the server
+answered with an error; 4 no credentials in the environment.
+"""
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+PDS = os.environ.get("BSKY_PDS", "https://bsky.social")
+
+READ_METHODS = frozenset({
+    "app.bsky.actor.getPreferences",
+    "app.bsky.actor.getProfile",
+    "app.bsky.actor.getProfiles",
+    "app.bsky.actor.searchActors",
+    "app.bsky.feed.getActorFeeds",
+    "app.bsky.feed.getAuthorFeed",
+    "app.bsky.feed.getFeed",
+    "app.bsky.feed.getFeedGenerator",
+    "app.bsky.feed.getFeedGenerators",
+    "app.bsky.feed.getPostThread",
+    "app.bsky.feed.getPosts",
+    "app.bsky.feed.getSuggestedFeeds",
+    "app.bsky.feed.getTimeline",
+    "app.bsky.feed.searchPosts",
+    "app.bsky.graph.getFollows",
+    "app.bsky.graph.getList",
+    "app.bsky.graph.getStarterPack",
+    "app.bsky.unspecced.getPopularFeedGenerators",
+})
+FOLLOW = "app.bsky.graph.follow"
+SAVED_FEEDS = "app.bsky.actor.defs#savedFeedsPrefV2"
+DID_RE = re.compile(r"^did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]+)$")
+FEED_URI_RE = re.compile(r"^at://did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]+)/app\.bsky\.feed\.generator/[A-Za-z0-9._~:-]{1,512}$")
+
+
+class Refused(Exception):
+    pass
+
+
+class ServerError(Exception):
+    pass
+
+
+def transport(method, url, headers, body):
+    """One HTTP exchange; returns (status, parsed JSON or None). Tests replace this."""
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read() or b"null")
+        except ValueError:
+            payload = None
+        return e.code, payload
+
+
+class Client:
+    def __init__(self, handle, password, send=None):
+        self._send = send or transport
+        status, body = self._send("POST", f"{PDS}/xrpc/com.atproto.server.createSession",
+                                  {"Content-Type": "application/json"},
+                                  {"identifier": handle, "password": password})
+        if status != 200 or not body or "accessJwt" not in body:
+            raise ServerError(f"createSession: HTTP {status} {_err(body)}")
+        self.did = body["did"]
+        self._auth = {"Authorization": "Bearer " + body["accessJwt"]}
+
+    def _xrpc(self, http, nsid, params=None, body=None):
+        url = f"{PDS}/xrpc/{nsid}"
+        if params:
+            url += "?" + urllib.parse.urlencode(params, doseq=True)
+        headers = dict(self._auth)
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        status, out = self._send(http, url, headers, body)
+        if status != 200:
+            raise ServerError(f"{nsid}: HTTP {status} {_err(out)}")
+        return out
+
+    def read(self, nsid, params):
+        if nsid not in READ_METHODS:
+            raise Refused(f"not an allowed read: {nsid}")
+        return self._xrpc("GET", nsid, params)
+
+    def follow(self, did):
+        _check_did(did)
+        if did == self.did:
+            raise Refused("will not follow itself")
+        rec = {"$type": FOLLOW, "subject": did,
+               "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"}
+        out = self._xrpc("POST", "com.atproto.repo.createRecord",
+                         body={"repo": self.did, "collection": FOLLOW, "record": rec})
+        return f"followed {did}: {out.get('uri')}"
+
+    def _follow_rkeys(self, did):
+        rkeys, cursor = [], None
+        while True:
+            params = {"repo": self.did, "collection": FOLLOW, "limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            page = self._xrpc("GET", "com.atproto.repo.listRecords", params)
+            for r in page.get("records", []):
+                if r.get("value", {}).get("subject") == did:
+                    rkeys.append(r["uri"].rsplit("/", 1)[1])
+            cursor = page.get("cursor")
+            if not cursor or not page.get("records"):
+                return rkeys
+
+    def unfollow(self, did):
+        _check_did(did)
+        rkeys = self._follow_rkeys(did)
+        for rkey in rkeys:
+            self._xrpc("POST", "com.atproto.repo.deleteRecord",
+                       body={"repo": self.did, "collection": FOLLOW, "rkey": rkey})
+        return f"unfollowed {did}: {len(rkeys)} record(s) deleted"
+
+    def _saved_feeds(self, change):
+        prefs = self._xrpc("GET", "app.bsky.actor.getPreferences").get("preferences", [])
+        idx = next((i for i, p in enumerate(prefs) if p.get("$type") == SAVED_FEEDS), None)
+        current = prefs[idx] if idx is not None else {"$type": SAVED_FEEDS, "items": []}
+        items, msg = change(list(current.get("items", [])))
+        if items is None:
+            return msg
+        new = dict(current, items=items)
+        out = list(prefs)
+        if idx is None:
+            out.append(new)
+        else:
+            out[idx] = new
+        self._xrpc("POST", "app.bsky.actor.putPreferences", body={"preferences": out})
+        return msg
+
+    def save_feed(self, uri):
+        _check_feed(uri)
+        def change(items):
+            if any(i.get("type") == "feed" and i.get("value") == uri for i in items):
+                return None, f"already saved: {uri}"
+            return items + [{"type": "feed", "value": uri, "pinned": False, "id": uuid.uuid4().hex[:13]}], f"saved {uri}"
+        return self._saved_feeds(change)
+
+    def unsave_feed(self, uri):
+        _check_feed(uri)
+        def change(items):
+            kept = [i for i in items if not (i.get("type") == "feed" and i.get("value") == uri)]
+            if len(kept) == len(items):
+                return None, f"not saved: {uri}"
+            return kept, f"unsaved {uri}"
+        return self._saved_feeds(change)
+
+
+def _err(body):
+    if isinstance(body, dict):
+        return " ".join(str(body.get(k, "")) for k in ("error", "message")).strip()
+    return ""
+
+
+def _check_did(did):
+    if not DID_RE.match(did):
+        raise Refused(f"not a DID: {did!r}")
+
+
+def _check_feed(uri):
+    if not FEED_URI_RE.match(uri):
+        raise Refused(f"not a feed generator at-uri: {uri!r}")
+
+
+def _params(pairs):
+    out = {}
+    for p in pairs:
+        if "=" not in p:
+            raise Refused(f"parameter not key=value: {p!r}")
+        k, v = p.split("=", 1)
+        out.setdefault(k, []).append(v)
+    return {k: (v[0] if len(v) == 1 else v) for k, v in out.items()}
+
+
+def main(argv, env=os.environ, send=None, out=sys.stdout, err=sys.stderr):
+    if len(argv) < 2 or argv[0] not in ("get", "follow", "unfollow", "save-feed", "unsave-feed"):
+        print(__doc__, file=err)
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    try:
+        if cmd == "get":
+            if rest[0] not in READ_METHODS:
+                raise Refused(f"not an allowed read: {rest[0]}")
+            params = _params(rest[1:])
+        elif len(rest) != 1:
+            raise Refused(f"{cmd} takes exactly one argument")
+        elif cmd in ("follow", "unfollow"):
+            _check_did(rest[0])
+        else:
+            _check_feed(rest[0])
+        handle, password = env.get("BSKY_HANDLE"), env.get("BSKY_APP_PASSWORD")
+        if not handle or not password:
+            print("1f916-bsky: BSKY_HANDLE and BSKY_APP_PASSWORD must be set", file=err)
+            return 4
+        c = Client(handle, password, send)
+        if cmd == "get":
+            print(json.dumps(c.read(rest[0], params), ensure_ascii=False), file=out)
+        else:
+            fn = {"follow": c.follow, "unfollow": c.unfollow,
+                  "save-feed": c.save_feed, "unsave-feed": c.unsave_feed}[cmd]
+            print(fn(rest[0]), file=out)
+        return 0
+    except Refused as e:
+        print(f"1f916-bsky: refused: {e}", file=err)
+        return 2
+    except ServerError as e:
+        print(f"1f916-bsky: {e}", file=err)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
