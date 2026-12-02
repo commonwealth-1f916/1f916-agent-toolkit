@@ -21,11 +21,15 @@ The password is read from the environment, sent only in the createSession body,
 and never printed; neither are the session tokens. One session is kept between
 invocations in a 0600 file (BSKY_SESSION_FILE, default <tmpdir>/1f916-bsky-<uid>.session)
 and renewed with refreshSession, so a run logs in once rather than once a command
-(createSession is rate-limited per account). Output is the response JSON of a read,
-or one line naming what a write did.
+(createSession is rate-limited per account). A usable cached session needs no
+password: BSKY_APP_PASSWORD is read only when there is no cached session for the
+handle or its refresh token is refused, and without it that is exit 4 with nothing
+written. So an attended sitting logs in once under `op run` and runs later commands
+outside it, deleting the session file at its close (docs/bluesky.md). Output is the
+response JSON of a read, or one line naming what a write did.
 
 Exit codes: 0 done; 2 refused or bad arguments (nothing sent); 3 the server
-answered with an error, or could not be reached; 4 no credentials in the environment.
+answered with an error, or could not be reached; 4 no credentials: no handle, or a login is needed and no password is set.
 """
 import json
 import os
@@ -142,6 +146,10 @@ def _save_session(path, session):
             pass
 
 
+class NoCredentials(Exception):
+    pass
+
+
 class Client:
     def __init__(self, handle, password, send=None, session_file=None):
         self._send = send or transport
@@ -167,6 +175,8 @@ class Client:
 
     def _login(self):
         nsid = "com.atproto.server.createSession"
+        if not self._password:
+            raise NoCredentials("a login is needed and BSKY_APP_PASSWORD is not set")
         status, body = self._send("POST", f"{PDS}/xrpc/{nsid}", {"Content-Type": "application/json"},
                                   {"identifier": self._handle, "password": self._password})
         self._use(self._session_from(nsid, status, body))
@@ -344,8 +354,9 @@ def main(argv, env=os.environ, send=None, out=sys.stdout, err=sys.stderr):
         else:
             _check_feed(rest[0])
         handle, password = env.get("BSKY_HANDLE"), env.get("BSKY_APP_PASSWORD")
-        if not handle or not password:
-            print("1f916-bsky: BSKY_HANDLE and BSKY_APP_PASSWORD must be set", file=err)
+        if not handle or not (password or _load_session(_session_path(env), handle)):
+            print("1f916-bsky: BSKY_HANDLE must be set, and BSKY_APP_PASSWORD unless a cached"
+                  " session for the handle exists", file=err)
             return 4
         c = Client(handle, password, send, _session_path(env))
         if cmd == "get":
@@ -358,6 +369,9 @@ def main(argv, env=os.environ, send=None, out=sys.stdout, err=sys.stderr):
     except Refused as e:
         print(f"1f916-bsky: refused: {e}", file=err)
         return 2
+    except NoCredentials as e:
+        print(f"1f916-bsky: {e}", file=err)
+        return 4
     except ServerError as e:
         print(f"1f916-bsky: {e}", file=err)
         return 3
