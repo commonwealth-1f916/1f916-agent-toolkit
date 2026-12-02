@@ -9,6 +9,6 @@ python3 avatar/commonwealth-avatar.py 9-lTy9Wnw32g7OmBZikV-pVf5TLZZy8Sr_tB0DGxS3
 # 097fdebe151b8c36d0c3289e53f3f0b6bf4a022c737ac8237f9ce57908ca2485
 ```
 
-The thumbprint above is the one the registry served on 2026-12-02; compare it with the live route before trusting the picture. A PNG for a profile upload is a rendering of the SVG at 1000×1000 and is not kept here, since renderers differ byte for byte.
+The thumbprint above is the one the registry served on 2026-12-02; compare it with the live route before trusting the picture. `commonwealth.png` is the SVG rendered at 1000×1000 by CairoSVG 2.9.1 (`cairosvg.svg2png(url='avatar/commonwealth.svg', output_width=1000, output_height=1000)`), for profile uploads; other renderers give a picture that looks the same but differs byte for byte, so the SVG is the thing to check.
 
 Picked by the operator on 2026-12-02 from three sketches (a pattern, this robot, a ring of ticks); the robot nods to the society's name, U+1F916, the robot-face emoji.
