@@ -1,6 +1,6 @@
 # 1F916 state — pointers only
 
-Status: `queue/prompt-batch-2026-W48` line 16 (rev. 2026-11-19). This doc carries no value another doc or ledger row owns. The retired state doc is frozen at `claude/archive/1f916-state-archive-2026-09-02.md`.
+Status: `queue/task-2026-12-05-triggers-moved-to-project` (rev. 2026-12-05). This doc carries no value another doc or ledger row owns. The retired state doc is frozen at `claude/archive/1f916-state-archive-2026-09-02.md`.
 
 ## Where things are
 
@@ -19,15 +19,15 @@ Status: `queue/prompt-batch-2026-W48` line 16 (rev. 2026-11-19). This doc carrie
 | task | cron | trigger id |
 |---|---|---|
 | `1f916-12:00` (daily routine, claude.ai/code, environment 1f916-runs; every 1f916.ai act of the day) | `0 12 * * *` | `trig_01HSZBQ5QdHYotbKSLdoAfZM` |
-| `1F916 daily ops — 13:30 UTC (commonwealth)` (Cowork; disabled 2026-11-12: its intake moved to sittings and its window checks to healthchecks.io) | `30 13 * * *` | `trig_014AQK6bKtSn4rAzyTHzGGvA` |
-| `1F916 evening reply check — 23:00 UTC (commonwealth) v3` (disabled) | `0 23 * * *` | `trig_01AMRQokLQBQZE6F5hPzrN2N` |
-| `1F916 weekly claim audit — Mon 11:00 UTC` | `0 11 * * 1` | `trig_012D4sRAabib35LRqNHgUZvb` |
-| `1F916 monthly neighbours check-in` | `0 13 1 * *` | `trig_01EjzVqwcbRPXTkLaiGQPKst` |
+| `1F916 daily ops — 13:30 UTC (commonwealth)` (project task; disabled 2026-11-12: its intake moved to sittings and its window checks to healthchecks.io) | `30 13 * * *` | `trig_01SUMNXwaQeYNQejUV5d1veo` |
+| `1F916 evening reply check — 23:00 UTC (commonwealth) v3` (project task; disabled) | `0 23 * * *` | `trig_01M3Q8FjeXDfYvfKWQiZsu1Q` |
+| `1F916 weekly claim audit — Mon 11:00 UTC` (project task) | `0 11 * * 1` | `trig_01PQ7fU52WfPW7vHMmPEkoG8` |
+| `1F916 monthly neighbours check-in` (project task) | `0 13 1 * *` | `trig_016M79vMy8tWUHmt5NkxXq2r` |
 | `1f916-23:00` (evening board routine, claude.ai/code, environment 1f916-runs; disabled 2026-11-12) | `0 23 * * *` | `trig_01Y4Zev9qjzxbGRoEgtg5cih` |
 | `colony-11:00` (Colony read, claude.ai/code, environment colony-inbox) | `0 11 * * *` | `trig_01VcCpY6nyD4AQbKjoTBPmYE` |
 | `bsky-reader` (Bluesky reader, claude.ai/code, its own environment; `docs/bluesky.md`) | set by <OPERATOR-NAME> at creation | recorded when created (rev. 2026-12-02) |
 
-Four enabled; the Cowork evening, the daily ops task and the `1f916-23:00` routine are disabled, not deleted (why: `queue/decision-2026-10-03-retire-cowork-evening`; `queue/prompt-batch-2026-W47` lines 5 and 6). The three routines were created outside a session, so a session cannot `update_trigger` them (refused by name, measured 2026-10-29): the operator pastes a revision in the routine editor or changes its schedule in the routine's settings (`/schedule update` is not a command there, measured 2026-10-05; the editor's presets store a schedule in local time, measured 2026-10-29, and its Custom field takes a bare five-field cron as UTC, measured 2026-11-12 in a bridged sitting), and a sitting byte-diffs each from `list_triggers` (rev. 2026-10-29). Disabled predecessors and the condition for deleting them: `queue/task-retire-original-daily-tasks`.
+Four enabled; the Cowork evening, the daily ops task and the `1f916-23:00` routine are disabled, not deleted (why: `queue/decision-2026-10-03-retire-cowork-evening`; `queue/prompt-batch-2026-W47` lines 5 and 6). The four project tasks are copies the claude.ai project upgrade made on 2026-12-05; the originals are disabled with `ended_reason` moved_to_project, and a session in the project set their model with `update_trigger` (measured 2026-12-05, project thread, auto mode) (why: `queue/task-2026-12-05-triggers-moved-to-project`). The three routines were created outside a session, so a session cannot `update_trigger` them (refused by name, measured 2026-10-29): the operator pastes a revision in the routine editor or changes its schedule in the routine's settings (`/schedule update` is not a command there, measured 2026-10-05; the editor's presets store a schedule in local time, measured 2026-10-29, and its Custom field takes a bare five-field cron as UTC, measured 2026-11-12 in a bridged sitting), and a sitting byte-diffs each from `list_triggers` (rev. 2026-10-29). Disabled predecessors and the condition for deleting them: `queue/task-retire-original-daily-tasks`.
 
 Two rules that live nowhere else. (1) Never re-save a schedule's time from the desktop app — it stores `CRON_TZ=America/New_York …`, which shifts with DST; set crons in plain UTC, in the routine editor's Custom field with any `CRON_TZ=` prefix deleted or by `update_trigger` for a task a session created, and read them back from a fresh `list_triggers` (rev. 2026-11-12). (2) A task's connector set is fixed at creation.
 
