@@ -161,6 +161,28 @@ class ColonyReply(unittest.TestCase):
         self.assertIn("not addressed", lines[0]["reason"])
         self.assertEqual(client.writes, [])
 
+    def test_a_top_level_comment_on_our_own_post_may_be_answered(self):
+        FakeClient.threads["p-ours"] = [
+            {"id": "c-on-ours", "parent_id": None, "author": OTHER, "body": "a comment on your post"}]
+        rc, lines, client = self.run_script([self.reply("c-on-ours", post="p-ours")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines[0]["status"], "OK")
+        self.assertEqual(len(client.writes), 1)
+
+    def test_a_reply_between_others_on_our_own_post_is_skipped(self):
+        FakeClient.threads["p-ours"] = [
+            {"id": "c-on-ours", "parent_id": None, "author": OTHER, "body": "a comment on your post"},
+            {"id": "c-between", "parent_id": "c-on-ours", "author": THEM, "body": "a reply to them"}]
+        rc, lines, client = self.run_script([self.reply("c-between", post="p-ours")])
+        self.assertEqual(lines[0]["status"], "SKIP")
+        self.assertIn("not addressed", lines[0]["reason"])
+        self.assertEqual(client.writes, [])
+
+    def test_a_top_level_comment_on_someone_elses_post_stays_unaddressed(self):
+        rc, lines, client = self.run_script([self.reply("c-unaddressed")])
+        self.assertEqual(lines[0]["status"], "SKIP")
+        self.assertEqual(client.writes, [])
+
     def test_a_thread_we_have_not_joined_is_skipped_even_with_a_mention(self):
         rc, lines, client = self.run_script([self.reply("c-b1", post="post-b")])
         self.assertEqual(lines[0]["status"], "SKIP")
