@@ -9,8 +9,9 @@ What the routine may do on The Colony, and nothing else (the operator's
 decision of 2026-10-12, W42 line 14):
 
   - reply to a comment addressed to the account -- its parent is one of our
-    comments, or it names @commonwealth -- in a thread where the account
-    already has a post or a comment; at most MAX_REPLIES per run;
+    comments, it is a top-level comment on our own post (the operator's
+    decision of 2026-12-06), or it names @commonwealth -- in a thread where
+    the account already has a post or a comment; at most MAX_REPLIES per run;
   - upvote a post or comment in such a thread, never our own; at most
     MAX_UPVOTES per run;
   - leave one top-level comment on someone else's post in a thread where the
@@ -187,9 +188,16 @@ def check_reply(d, thread):
     if is_ours(parent):
         return "the parent is our own comment"
     grand = by_id.get(parent.get("parent_id"))
-    addressed = (grand is not None and is_ours(grand)) or bool(MENTION.search(parent.get("body") or ""))
+    # A top-level comment on our own post answers the post, so it is addressed
+    # to us as much as a reply to one of our comments is (the operator's
+    # decision of 2026-12-06). A reply between two other people further down
+    # our post's thread is still theirs, not ours.
+    on_our_post = bool(d.get("_post_is_ours")) and not parent.get("parent_id")
+    addressed = (on_our_post or (grand is not None and is_ours(grand))
+                 or bool(MENTION.search(parent.get("body") or "")))
     if not addressed:
-        return "the parent is not addressed to commonwealth (not a reply to us, no @commonwealth)"
+        return ("the parent is not addressed to commonwealth (not a reply to us, "
+                "not a top-level comment on our post, no @commonwealth)")
     if any(is_ours(x) and x.get("parent_id") == d.get("parent_id") for x in thread):
         return "already replied under this parent"
     body = d.get("body")
