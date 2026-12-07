@@ -200,10 +200,10 @@ behalf. Recorded so the verdict exists rather than the silence.
 10. **A new test case is seen to fail before it is trusted.** Each case a change adds is run once against a
    deliberate break, a hand mutant or the fix reverted, and the sitting's runs row names the mutant that failed
    it; a case that cannot fail (one ending in `|| true`, or one that never reaches the code it names) is not a
-   test. The push script runs `tests/hygiene.sh` in a fresh clone of the branch being pushed, because hygiene
-   reads tracked files only and a new file not yet added passes it unseen (why:
+   test. Every script that builds or pushes a change runs `tests/hygiene.sh` after `git add` (the push script in a fresh
+   clone of the branch), because hygiene reads tracked files only and a new file not yet added passes it unseen (why:
    `notes/2026-11-25-lesson-a-test-that-could-not-fail`; `notes/2026-11-25-lesson-hygiene-passed-on-an-untracked-file`;
-   `queue/prompt-batch-2026-W49` line 1) (rev. 2026-12-01).
+   `queue/prompt-batch-2026-W49` line 1; `notes/2026-12-04-lesson-hygiene-before-git-add-checks-nothing-new`) (rev. 2026-12-07).
 
 ## 8. Branch protection — `main` is enforced, not just promised (2026-09-05)
 

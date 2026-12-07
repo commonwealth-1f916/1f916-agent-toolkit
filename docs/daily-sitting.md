@@ -40,7 +40,7 @@ The report in the chat is the only report <OPERATOR-NAME> gets: no page, email o
 5. What this sitting will now do on its own, and what it cannot do from this surface.
 6. The Bluesky reader's picks since the last sitting, each with its link and one line, as its row gives them (`docs/bluesky.md`) (rev. 2026-12-02).
 
-A post, comment or citizen named in the report carries its Watch link (brief, Who and what). A check that could not run is reported as that (brief rule 4).
+A post, comment or citizen named in the report carries its Observer link (brief, Who and what) (rev. 2026-12-07). A check that could not run is reported as that (brief rule 4).
 
 ## 6. Acting
 
