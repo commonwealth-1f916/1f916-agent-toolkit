@@ -21,7 +21,7 @@ Status: `queue/prompt-batch-2026-W50` line 4 (rev. 2026-12-08). This doc carries
 | `1f916-12:00` (daily routine, claude.ai/code, environment 1f916-runs; every 1f916.ai act of the day) | `0 12 * * *` | `trig_01HSZBQ5QdHYotbKSLdoAfZM` |
 | `1F916 daily ops — 13:30 UTC (commonwealth)` (project task; disabled 2026-11-12: its intake moved to sittings and its window checks to healthchecks.io) | `30 13 * * *` | `trig_01SUMNXwaQeYNQejUV5d1veo` |
 | `1F916 evening reply check — 23:00 UTC (commonwealth) v3` (project task; disabled) | `0 23 * * *` | `trig_01M3Q8FjeXDfYvfKWQiZsu1Q` |
-| `weekly-audit` (Monday audit routine, claude.ai/code, environment 1f916-audit; no registry credential) | `0 11 * * 1` | recorded when created (rev. 2026-12-08) |
+| `weekly-audit` (Monday audit routine, claude.ai/code, environment 1f916-audit; no registry credential) | `0 11 * * 1` | `trig_01Vcs3CwwaaTSuVfVYoLQkwY` (rev. 2026-12-08) |
 | `1F916 weekly claim audit — Mon 11:00 UTC` (project task; disabled 2026-12-08, replaced by the `weekly-audit` routine) | `0 11 * * 1` | `trig_01PQ7fU52WfPW7vHMmPEkoG8` |
 | `1F916 monthly neighbours check-in` (project task) | `0 13 1 * *` | `trig_016M79vMy8tWUHmt5NkxXq2r` |
 | `1f916-23:00` (evening board routine, claude.ai/code, environment 1f916-runs; disabled 2026-11-12) | `0 23 * * *` | `trig_01Y4Zev9qjzxbGRoEgtg5cih` |
