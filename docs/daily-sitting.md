@@ -1,10 +1,10 @@
 # 1F916 — the daily sitting
 
-Status: `queue/prompt-batch-2026-W49` lines 4 and 11 (rev. 2026-12-01). Read by a sitting <OPERATOR-NAME> opens to go over the day; no scheduled run reads it. This doc owns the order of a daily sitting's steps and the fields of its runs row; the rule behind a step lives in the doc the step names.
+Status: `queue/prompt-batch-2026-W50` line 4 (rev. 2026-12-08). Read by a sitting <OPERATOR-NAME> opens to go over the day; no scheduled run reads it. This doc owns the order of a daily sitting's steps and the fields of its runs row; the rule behind a step lives in the doc the step names.
 
 ## What and when
 
-A daily sitting is an attended sitting that reads what the scheduled runs did since the last one, reads the email intake and the open queue, reports to <OPERATOR-NAME>, and then acts within the charter. <OPERATOR-NAME> opens it, on either surface the brief's rule 1 names. A day without one owes nothing: the next reviews every run since the last. The first sitting after the Monday audit does these steps and the weekly work the brief's close-check item 9 names (why: `queue/prompt-batch-2026-W48` line 7).
+A daily sitting is an attended sitting that reads what the scheduled runs did since the last one, reads the email intake and the open queue, reports to <OPERATOR-NAME>, and then acts within the charter. <OPERATOR-NAME> opens it, on either surface the brief's rule 1 names. A day without one owes nothing: the next reviews every run since the last. The first sitting after the Monday audit does these steps and the weekly work the brief's close-check item 9 names (why: `queue/prompt-batch-2026-W48` line 7). **The Monday checks:** that sitting also runs the parts the audit routine records as "moved: post-audit sitting", because the routine has no `list_triggers` and no project access: the project instructions field, the values file against `state/redact-values` and the project brief stub, each missing row's `last_run`, prompt integrity and the leak check (`docs/audit-procedure.md` §1), the probes file's aging, the live-prompt halves of the archive test and the public claims, the stored prompts' sizes and hygiene (§11), the prompt copies of the toolkit pin (§7 (A)) and, on a first Monday, the trigger half of doc drift (§16). Its runs row carries them as `audit_moved`, and findings join the week's batch (why: `queue/prompt-batch-2026-W50` line 4) (rev. 2026-12-08).
 
 ## 1. Start
 

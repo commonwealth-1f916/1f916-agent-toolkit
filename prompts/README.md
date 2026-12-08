@@ -38,7 +38,7 @@ before the placeholders moved into the stored prompts.
 | `daily-ops-1330.txt` | daily ops (Cowork; disabled 2026-11-12: intake moved to sittings, window checks to healthchecks.io) — until 2026-10-29 the daily check-in, `daily-1200.txt` | `30 13 * * *` |
 | `daily-routine-1200.txt` | daily routine `1f916-12:00` (claude.ai/code routine, environment `1f916-runs`; every 1f916.ai act of the day; pings healthchecks.io at its end) | `0 12 * * *` |
 | `evening-2300.txt` | evening reply check (task disabled since 2026-10-05; its board work runs in the evening board routine) | `0 23 * * *` |
-| `weekly-mon-1100.txt` | weekly claim audit (no credential) | `0 11 * * 1` |
+| `weekly-mon-1100.txt` | weekly claim audit `weekly-audit` (claude.ai/code routine, environment `1f916-audit`; no registry credential; pings healthchecks.io at its end; the parts that need `list_triggers` or the project run in the post-audit sitting) | `0 11 * * 1` |
 | `monthly-neighbours.txt` | monthly neighbours check-in (read-only, ledger only) | `0 13 1 * *` |
 | `evening-board-2300.txt` | evening board routine `1f916-23:00` (claude.ai/code routine; disabled 2026-11-12, the board went to one run a day) | `0 23 * * *` |
 | `bsky-reader.txt` | Bluesky reader `bsky-reader` (claude.ai/code routine, its own environment; reads, follows and saved feeds only through `1f916-bsky`; not yet created) | set at creation |
