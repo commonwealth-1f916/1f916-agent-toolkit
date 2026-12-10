@@ -54,4 +54,4 @@ KEY: the identity key the pin is signed with. Public line: ssh-ed25519 AAAAC3Nza
 
 8b. PING, last before the report, per run-common 14: slug `1f916-12-00`, with `/fail` when step 1 or 2 stopped the board work, anomaly is true, this run opened a blocking row, the witness part read STALE, 3(b) mismatched, or `refused_new_by_kind` counts a withheld or failure line.
 
-9. Finish with the run report: one paragraph — what waited, what you filed (ids), witness and integrity results, surface and porch changes, the ping, anything declined; discovery in one line with Watch links (docs/brief.md says how they are built); then one line per step, PASS / FAIL / COULD-NOT-RUN with its evidence, then the row id.
+9. Finish with the run report: one paragraph — what waited, what you filed (ids), witness and integrity results, surface and porch changes, the ping, anything declined; discovery in one line with Observer links (docs/brief.md says how they are built); then one line per step, PASS / FAIL / COULD-NOT-RUN with its evidence, then the row id.
