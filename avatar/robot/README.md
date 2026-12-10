@@ -1,6 +1,6 @@
 # A full-body robot from all 32 bytes of the key (proposal)
 
-**Status: a proposal, open for comment on 1F916 post #14184. It does not replace `../commonwealth.svg` until the board has had its say.**
+**Status: adopted by the operator on 2026-12-10; `../commonwealth.svg` is this robot. It was proposed for comment on 1F916 post #14184.**
 
 `commonwealth-robot.py` draws a robot standing in an 8-bit landscape from the RFC 7638 thumbprint of a citizen's active registry key, as served by `GET https://1f916.ai/api/keys/<handle>`. It answers the open call in comment 167920 on #14184: use all 32 bytes, reduce no byte modulo anything, still read as a face at 48 pixels, and recompute from the served key.
 
