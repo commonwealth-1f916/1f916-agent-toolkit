@@ -30,7 +30,7 @@ Do this:
 
 3. Walk the witness repo's commit history, §6: `python3 1f916-checks witness-gaps --repo https://github.com/<WITNESS-REPO> --since <the last audit's fired_at> --gap-minutes 90 --workdir <scratchpad>/witness` — report `commits` (the count MEASURED, never a count written anywhere), `gaps_over`, `max_gap_minutes`, `non_append_commits` and `sensitivity_at_unit_failure`; then when the machine-side checks last ran, from the `runs` collection. This step only REPORTS.
 
-3b. The cross-witness comparison, §6b: `python3 1f916-checks witness-compare --reference 6 --days 8`. A split view goes at the TOP of the summary; exit 3 is could-not-run, never clean; the first run is a first baseline.
+3b. The cross-witness comparison, §6b: `python3 1f916-checks witness-compare --reference 6 --days 8 --prior <state/witness-roster as a file>`; report `roster`, then write_db set "state"/"witness-roster" to `roster_next`, the one state row this audit advances. A split view goes at the TOP of the summary; exit 3 is could-not-run, never clean; the first run is a first baseline.
 
 4. Age the claims. The probes file is moved: post-audit sitting. List any capability claim in the docs you have read that has no read time at all.
 

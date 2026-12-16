@@ -856,6 +856,55 @@ def cmd_seal(ctx, args):
     return out
 
 
+def _seal_signature(obj, role):
+    if isinstance(obj, dict) and isinstance(obj.get("latest"), dict):
+        obj = obj["latest"]
+    sig = obj.get("signature") if isinstance(obj, dict) else None
+    if not isinstance(sig, str) or not sig:
+        raise CouldNotRun("%s carries no `signature` string" % role)
+    return obj, sig
+
+
+def cmd_seal_digests(ctx, args):
+    """W51 line 2: measure each seal-check the run sent instead of judging it.
+
+    Per --set LABEL GET BODY [RESPONSE]: GET is the GET /api/seals body the run
+    read, BODY the seal-check body it POSTed, RESPONSE the registry's answer.
+    A scheduled run holds no signer, so a body whose signature equals the
+    stored one byte for byte is a re-send: `form` is derived, never claimed,
+    and `differs` (a body that is not the stored signature) is a finding."""
+    sets = {}
+    for item in args.set or []:
+        if len(item) not in (3, 4):
+            raise UsageError("--set takes LABEL GET BODY [RESPONSE]")
+        label, get_path, body_path = item[:3]
+        if label in sets:
+            raise UsageError("--set names label %r twice" % label)
+        latest, get_sig = _seal_signature(ctx.read_json(get_path, "seals GET"), "the seals GET")
+        if latest.get("label") not in (None, label):
+            raise CouldNotRun("the seals GET for %r carries label %r" % (label, latest.get("label")))
+        body_bytes = ctx.read_file(body_path, "seal-check body")
+        try:
+            body = json.loads(body_bytes.decode("utf-8"))
+        except ValueError:
+            raise CouldNotRun("the seal-check body for %r is not JSON" % label)
+        _, out_sig = _seal_signature(body, "the seal-check body for %r" % label)
+        cell = {"seal_id": latest.get("id"),
+                "get_sig_sha256": sha256_hex(get_sig.encode("utf-8")),
+                "outbound_sig_sha256": sha256_hex(out_sig.encode("utf-8")),
+                "outbound_body_sha256": sha256_hex(body_bytes),
+                "equal": get_sig == out_sig}
+        if len(item) == 4:
+            resp = ctx.read_json(item[3], "seal-check response")
+            cell["check_id"] = resp.get("id") if isinstance(resp, dict) else None
+        sets[label] = cell
+    if not sets:
+        raise UsageError("give at least one --set LABEL GET BODY [RESPONSE]")
+    form = "resent" if all(c["equal"] for c in sets.values()) else "differs"
+    return {"seal_request_digests": sets, "seal_check_form": form,
+            "basis": "a routine holds no signer: equal signature bytes are a re-send"}
+
+
 def cmd_homepage(ctx, args):
     live = sha256_hex(ctx.fetch(args.live, cache_bust=True))
     repo = sha256_hex(ctx.fetch(args.repo_raw))
@@ -1527,6 +1576,115 @@ def witness_control(reference_points, directory_keys):
     return checks, all(c["ok"] for c in checks)
 
 
+def _roster_status(entry):
+    """One directory witness's status cell for the roster (W51 line 1).
+
+    `our_side` says whether the cause can be told to be ours: a 403 from a
+    host is named as a refusal without a side, because from inside a run our
+    proxy's refusal and the host's own read alike; a 404 or a stale feed is
+    the witness's side."""
+    st, reason = entry.get("status"), str(entry.get("reason") or "")
+    if st == "ok":
+        return "compared"
+    if st == "undiscoverable":
+        return "null_key"
+    if "404" in reason:
+        return "http_404"
+    if "no day file" in reason:
+        return "no_recent_day_file"
+    if "403" in reason or "allowlist" in reason.lower() or "proxy" in reason.lower():
+        return "refused_403"
+    return "other"
+
+
+def _roster_host(url):
+    try:
+        return urllib.parse.urlparse(url).hostname if isinstance(url, str) else None
+    except ValueError:
+        return None
+
+
+def _roster_current(rows, statuses=None):
+    """{id: entry} from directory rows; statuses maps id -> status cell, or
+    None where only the directory was read (the daily's witness-roster)."""
+    cur = {}
+    for w in rows:
+        if not isinstance(w, dict) or not isinstance(w.get("id"), int):
+            continue
+        key = w.get("public_key")
+        cur[w["id"]] = {"id": w["id"], "host": _roster_host(w.get("url")),
+                        "key_sha256": sha256_hex(key.encode("utf-8")) if isinstance(key, str) else None,
+                        "status": (statuses or {}).get(w["id"])}
+    return cur
+
+
+def _roster_prior(obj):
+    if isinstance(obj, dict) and isinstance(obj.get("data"), dict):
+        obj = obj["data"]
+    rows = obj.get("witnesses") if isinstance(obj, dict) else None
+    if not isinstance(rows, list):
+        raise CouldNotRun("the prior roster has no `witnesses` list")
+    prior = {}
+    for r in rows:
+        if not isinstance(r, dict) or not isinstance(r.get("id"), int):
+            raise CouldNotRun("a prior roster entry has no integer id")
+        if r["id"] in prior:
+            raise CouldNotRun("the prior roster lists witness #%d twice" % r["id"])
+        prior[r["id"]] = r
+    return prior
+
+
+def roster_diff(prior, cur, compare_status):
+    """What changed between the roster and the directory as read now."""
+    added = sorted(set(cur) - set(prior))
+    removed = sorted(set(prior) - set(cur))
+    rekeyed, host_changed, status_changed = [], [], []
+    for wid in sorted(set(cur) & set(prior)):
+        a, b = prior[wid], cur[wid]
+        if a.get("key_sha256") != b["key_sha256"]:
+            rekeyed.append({"id": wid, "from": a.get("key_sha256"), "to": b["key_sha256"]})
+        if a.get("host") != b["host"]:
+            host_changed.append({"id": wid, "from": a.get("host"), "to": b["host"]})
+        if compare_status and a.get("status") != b["status"]:
+            status_changed.append({"id": wid, "from": a.get("status"), "to": b["status"]})
+    out = {"added": added, "removed": removed, "rekeyed": rekeyed,
+           "host_changed": host_changed}
+    if compare_status:
+        out["status_changed"] = status_changed
+    out["changed"] = any(out[k] for k in out)
+    return out
+
+
+def roster_next(prior, cur, today):
+    nxt = []
+    for wid in sorted(cur):
+        e = dict(cur[wid])
+        e["first_seen"] = (prior.get(wid) or {}).get("first_seen") or today
+        e["last_seen"] = today
+        nxt.append(e)
+    return {"witnesses": nxt, "advanced": today}
+
+
+def cmd_witness_roster(ctx, args):
+    """The daily's half of W51 line 1: the directory's ids, hosts and key
+    digests against the roster, the same day. Reports only; the roster row is
+    advanced by the Monday audit alone, from witness-compare --prior."""
+    prior = _roster_prior(ctx.read_json(args.prior, "prior roster"))
+    directory = ctx.fetch_json(args.directory, cache_bust=False)
+    rows = directory.get("witnesses") if isinstance(directory, dict) else None
+    if not isinstance(rows, list):
+        raise CouldNotRun("the witness directory has no `witnesses` list")
+    if directory.get("has_more"):
+        raise CouldNotRun("the witness directory says has_more; this check reads one page")
+    cur = _roster_current(rows)
+    out = {"directory": {"url": args.directory, "rows": len(rows)},
+           "roster_ids": sorted(prior), "directory_ids": sorted(cur)}
+    out.update(roster_diff(prior, cur, compare_status=False))
+    out["scope"] = ("directory ids, hosts and key digests only; feeds are not read and no "
+                    "status is compared (the Monday audit's witness-compare --prior does both)")
+    return out
+
+
 def cmd_witness_compare(ctx, args):
     if args.days < 1:
         raise UsageError("--days must be at least 1")
@@ -1630,6 +1788,11 @@ def cmd_witness_compare(ctx, args):
                   "the registry serves; says nothing about heads no two share, about "
                   "consistency between sizes, or about whether operators are independent"),
     }
+    if args.prior:
+        prior = _roster_prior(ctx.read_json(args.prior, "prior roster"))
+        cur = _roster_current(rows, dict((w["id"], _roster_status(w)) for w in witnesses))
+        out["roster"] = roster_diff(prior, cur, compare_status=True)
+        out["roster_next"] = roster_next(prior, cur, today.isoformat())
     if len(compared) < 2:
         out["status_override"] = "degraded"
         out["reason_override"] = "fewer than two witnesses compared"
@@ -3244,7 +3407,8 @@ RUNS_ROW_SOURCE = {"model_check": "model", "previous_window": "window"}
 DAILY_JUDGEMENT_FIELDS = (
     "anomaly", "board_writes", "build", "classifier_refusals", "gate", "intake",
     "inbox_handled", "kind", "mentions_unresolved", "model", "note", "porch_id",
-    "post_slot", "quota_after", "request_audit", "scan", "seal_check_id",
+    "post_slot", "quota_after", "request_audit", "scan", "seal_check_form", "seal_check_id",
+    "seal_request_digests",
     "seal_checks_liveness", "tags_placed", "votes_cast", "watch", "window", "written_by",
 )
 DAILY_JUDGEMENT_NESTED = (
@@ -3643,6 +3807,14 @@ def cmd_runs_row(ctx, args):
         row["front"]["limit"] = args.front_limit
         produced["front"] = sorted(row["front"])
 
+    if args.seal_digests:
+        sd = ctx.read_json(args.seal_digests, "seal-digests output")
+        if not isinstance(sd, dict) or sd.get("status") != "ok":
+            raise CouldNotRun("--seal-digests is not an ok seal-digests output: %s"
+                              % args.seal_digests)
+        row["seal_request_digests"] = sd.get("seal_request_digests")
+        row["seal_check_form"] = sd.get("seal_check_form")
+        produced["seal_request_digests"] = sorted(row["seal_request_digests"] or {})
     if args.docket:
         docket = ctx.read_json(args.docket, "docket output")
         if not isinstance(docket, dict):
@@ -3681,6 +3853,13 @@ def cmd_runs_row(ctx, args):
             raise CouldNotRun("judgement carries stamp(s) no clock wrote: %s -- copy "
                               "each from `date -u` or a tool result, whole"
                               % "; ".join(stamps))
+        if args.seal_digests:
+            for owned in ("seal_check_form", "seal_request_digests"):
+                if owned in judgement:
+                    raise CouldNotRun(
+                        "judgement carries %s: --seal-digests measured it (form %r), and "
+                        "the row carries the measurement, not a claim (W51 line 2)"
+                        % (owned, row.get("seal_check_form")))
         clash = _judgement_collisions(produced, judgement)
         if clash:
             raise CouldNotRun(
@@ -4173,6 +4352,12 @@ def build_parser():
                     help="directory id of the operator's own witness; the control is seeded from it")
     s.add_argument("--days", type=int, default=7,
                     help="day-file feeds: UTC days read, today included (default 7)")
+    s.add_argument("--prior", help="state/witness-roster as a JSON file: report what changed "
+                   "and emit roster_next (W51 line 1)")
+    s = sub.add_parser("witness-roster", parents=[common_parser()])
+    s.add_argument("--directory", default=REGISTRY + "/api/witnesses",
+                   help="the witness directory (default: the registry's)")
+    s.add_argument("--prior", required=True, help="state/witness-roster as a JSON file")
 
     s = sub.add_parser("hygiene", parents=[common_parser()])
     s.add_argument("--doc", action="append")
@@ -4288,6 +4473,11 @@ def build_parser():
                    choices=["daily", "evening", "evening-board", "audit", "sitting"])
     s.add_argument("--front-limit", type=int, default=100)
     s.add_argument("--prev-row", help="the newest earlier runs row of the same kind, as a read_db file")
+    s.add_argument("--seal-digests", help="a `seal-digests` output as a file: the row's "
+                   "seal_request_digests and seal_check_form, measured")
+    s = sub.add_parser("seal-digests", parents=[common_parser()])
+    s.add_argument("--set", action="append", nargs="+", metavar="ARG",
+                   help="LABEL GET BODY [RESPONSE]: one seal-check the run sent (repeatable)")
     s = sub.add_parser("runs-chain", parents=[common_parser()])
     s.add_argument("--dir", required=True, help="a read_db out_dir holding runs/")
     s.add_argument("--kind", required=True, choices=list(CHAIN_KINDS))
@@ -4299,11 +4489,12 @@ COMMANDS = {
     "surface": cmd_surface, "witness": cmd_witness, "hashes": cmd_hashes, "seal": cmd_seal,
     "homepage": cmd_homepage, "bindings": cmd_bindings, "model": cmd_model, "front": cmd_front,
     "docket": cmd_docket, "push-verify": cmd_push_verify, "window": cmd_window,
-    "witness-gaps": cmd_witness_gaps, "witness-compare": cmd_witness_compare, "hygiene": cmd_hygiene, "tally": cmd_tally,
+    "witness-gaps": cmd_witness_gaps, "witness-compare": cmd_witness_compare, "witness-roster": cmd_witness_roster, "hygiene": cmd_hygiene, "tally": cmd_tally,
     "queue-age": cmd_queue_age, "intake-reconcile": cmd_intake_reconcile, "cost": cmd_cost, "requests": cmd_requests, "lesson-chains": cmd_lesson_chains, "manifest": cmd_manifest, "all": cmd_all,
     "prompt-integrity": cmd_prompt_integrity,
     "changes-sweep": cmd_changes_sweep,
     "runs-row": cmd_runs_row,
+    "seal-digests": cmd_seal_digests,
     "runs-chain": cmd_runs_chain,
     "stamp": cmd_stamp,
     "official": cmd_official,

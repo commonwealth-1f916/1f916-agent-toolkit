@@ -3687,3 +3687,196 @@ class RunChain(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# W51 line 1: the witness roster (witness-compare --prior, witness-roster)
+
+class WitnessRoster(Base):
+    # WitnessCompare's fixtures, borrowed rather than inherited so its tests
+    # do not run twice.
+    REG = WitnessCompare.REG
+
+    def setUp(self):
+        Base.setUp(self)
+        self.mod = load_module()
+        self.seeds = {i: hashlib.sha256(b"fixture witness %d" % i).digest() for i in range(1, 12)}
+        self.pubs = {i: self.mod.ed25519_keypair(s)[0] for i, s in self.seeds.items()}
+    row, feed, entry = WitnessCompare.row, WitnessCompare.feed, WitnessCompare.entry
+    directory, standard, wc = WitnessCompare.directory, WitnessCompare.standard, WitnessCompare.wc
+
+    def roster(self, entries):
+        return self.write("roster.json", {"witnesses": entries, "advanced": "2026-09-18"})
+
+    def key_digest(self, wid):
+        return sha(self.mod.b64u_encode(self.pubs[wid]).encode("utf-8"))
+
+    def prior_for(self, ids, over=None):
+        over = over or {}
+        out = []
+        for wid in ids:
+            e = {"id": wid, "host": "w%d.example.invalid" % wid, "key_sha256": self.key_digest(wid),
+                 "status": "compared", "first_seen": "2026-09-01", "last_seen": "2026-09-18"}
+            e.update(over.get(wid, {}))
+            out.append(e)
+        return out
+
+    def test_an_unchanged_roster_reports_no_change_and_advances(self):
+        self.directory(self.standard())
+        out = self.wc("--prior", self.roster(self.prior_for([6, 7, 8])))
+        r = out["roster"]
+        self.assertFalse(r["changed"])
+        self.assertEqual((r["added"], r["removed"], r["rekeyed"], r["status_changed"]),
+                         ([], [], [], []))
+        nxt = {e["id"]: e for e in out["roster_next"]["witnesses"]}
+        self.assertEqual(nxt[6]["first_seen"], "2026-09-01")
+        self.assertEqual(nxt[6]["last_seen"], "2026-09-25")
+        self.assertEqual(out["roster_next"]["advanced"], "2026-09-25")
+
+    def test_added_removed_rekeyed_and_status_changes_are_named_by_id(self):
+        entries = self.standard()
+        entries.append(self.entry(9, "https://w9.example.invalid/c.jsonl", key=False))
+        self.directory(entries)
+        prior = self.prior_for([6, 7, 8, 10], {
+            7: {"key_sha256": sha(b"an older key")},
+            8: {"status": "http_404"}})
+        out = self.wc("--prior", self.roster(prior))
+        r = out["roster"]
+        self.assertTrue(r["changed"])
+        self.assertEqual(r["added"], [9])
+        self.assertEqual(r["removed"], [10])
+        self.assertEqual([x["id"] for x in r["rekeyed"]], [7])
+        self.assertIn({"id": 8, "from": "http_404", "to": "compared"}, r["status_changed"])
+        nxt = {e["id"]: e for e in out["roster_next"]["witnesses"]}
+        self.assertEqual(nxt[9]["status"], "null_key")
+        self.assertEqual(nxt[9]["first_seen"], "2026-09-25")
+        self.assertNotIn(10, nxt)
+
+    def test_a_404_and_a_refusal_get_their_own_status_cells(self):
+        mod = self.mod
+        self.assertEqual(mod._roster_status({"status": "could_not_run",
+                                             "reason": "HTTP 404 from the directory url"}), "http_404")
+        self.assertEqual(mod._roster_status({"status": "could_not_run",
+                                             "reason": "fetch failed: HTTP Error 403: Forbidden"}),
+                         "refused_403")
+        self.assertEqual(mod._roster_status({"status": "could_not_run",
+                                             "reason": "no day file in the last 7 days"}),
+                         "no_recent_day_file")
+        self.assertEqual(mod._roster_status({"status": "undiscoverable"}), "null_key")
+        self.assertEqual(mod._roster_status({"status": "ok"}), "compared")
+        self.assertEqual(mod._roster_status({"status": "could_not_run", "reason": "x"}), "other")
+
+    def test_without_prior_no_roster_is_emitted(self):
+        self.directory(self.standard())
+        out = self.wc()
+        self.assertNotIn("roster", out)
+        self.assertNotIn("roster_next", out)
+
+    def test_a_malformed_prior_is_could_not_run(self):
+        self.directory(self.standard())
+        bad = self.write("bad.json", {"rows": []})
+        self.assertIn("no `witnesses` list", self.wc("--prior", bad, want=3)["reason"])
+        dup = self.roster(self.prior_for([6, 6]))
+        self.assertIn("twice", self.wc("--prior", dup, want=3)["reason"])
+
+    def test_witness_roster_reads_the_directory_only_and_compares_no_status(self):
+        entries = self.standard()
+        entries.append(self.entry(9, "https://moved.example.invalid/c.jsonl"))
+        self.directory(entries)
+        prior = self.prior_for([6, 7, 8, 9], {8: {"status": "http_404"},
+                                             9: {"host": "w9.example.invalid"}})
+        out = self.run_checks("witness-roster", "--prior", self.roster(prior))
+        self.assertNotIn("status_changed", out)
+        self.assertEqual(out["host_changed"], [{"id": 9, "from": "w9.example.invalid",
+                                                "to": "moved.example.invalid"}])
+        self.assertTrue(out["changed"])
+        self.assertNotIn("roster_next", out)
+        # a ledger file shape ({"data": {...}}) is read the same way
+        wrapped = self.write("wrapped.json", {"data": {"witnesses": self.prior_for([6, 7, 8, 9])}})
+        out = self.run_checks("witness-roster", "--prior", wrapped)
+        self.assertEqual(out["host_changed"][0]["id"], 9)
+        self.assertEqual(out["rekeyed"], [])
+
+
+# ---------------------------------------------------------------------------
+# W51 line 2: seal-check digests, measured
+
+class SealDigests(Base):
+    SIG = "c2lnbmF0dXJlLWJ5dGVz"
+
+    def files(self, label="continuity-core", body_sig=None, seal_id=905, check_id=11296,
+              get_label=None):
+        g = self.write("get-%s.json" % label, {"count": 3, "latest": {
+            "id": seal_id, "label": get_label or label, "hash": "ab" * 32, "signature": self.SIG}})
+        b = self.write("body-%s.json" % label, {"label": label, "hash": "ab" * 32,
+                                                "signature": body_sig or self.SIG})
+        r = self.write("resp-%s.json" % label, {"id": check_id, "sealed": False, "checked": True})
+        return g, b, r
+
+    def test_a_resent_body_is_measured_equal_and_its_form_derived(self):
+        g, b, r = self.files()
+        out = self.run_checks("seal-digests", "--set", "continuity-core", g, b, r)
+        cell = out["seal_request_digests"]["continuity-core"]
+        self.assertTrue(cell["equal"])
+        self.assertEqual(cell["get_sig_sha256"], cell["outbound_sig_sha256"])
+        self.assertEqual(cell["get_sig_sha256"], sha(self.SIG.encode("utf-8")))
+        self.assertEqual((cell["seal_id"], cell["check_id"]), (905, 11296))
+        with open(b, "rb") as fh:
+            self.assertEqual(cell["outbound_body_sha256"], sha(fh.read()))
+        self.assertEqual(out["seal_check_form"], "resent")
+
+    def test_a_body_with_another_signature_is_differs_never_fresh(self):
+        g, b, _ = self.files(body_sig="b3RoZXI")
+        g2, b2, _ = self.files(label="homepage", seal_id=27792)
+        out = self.run_checks("seal-digests", "--set", "continuity-core", g, b,
+                              "--set", "homepage", g2, b2)
+        self.assertFalse(out["seal_request_digests"]["continuity-core"]["equal"])
+        self.assertTrue(out["seal_request_digests"]["homepage"]["equal"])
+        self.assertNotIn("check_id", out["seal_request_digests"]["homepage"])
+        self.assertEqual(out["seal_check_form"], "differs")
+
+    def test_bad_inputs(self):
+        g, b, _ = self.files(get_label="homepage")
+        self.assertIn("carries label", self.run_checks(
+            "seal-digests", "--set", "continuity-core", g, b, want=3)["reason"])
+        nosig = self.write("nosig.json", {"label": "continuity-core"})
+        g, b, _ = self.files()
+        self.assertIn("no `signature`", self.run_checks(
+            "seal-digests", "--set", "continuity-core", g, nosig, want=3)["reason"])
+        self.run_checks("seal-digests", want=64)
+        self.run_checks("seal-digests", "--set", "x", g, want=64)
+        self.run_checks("seal-digests", "--set", "continuity-core", g, b,
+                        "--set", "continuity-core", g, b, want=64)
+
+
+class RunsRowSealDigests(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.all_path = self.write("all.json", fixture_bytes("all-output.json"))
+        sd = {"version": 1, "check": "seal-digests", "status": "ok", "seal_check_form": "resent",
+              "seal_request_digests": {"continuity-core": {"equal": True, "seal_id": 905}}}
+        self.sd = self.write("sd.json", sd)
+
+    def test_the_row_carries_the_measured_digests_and_form(self):
+        out = self.run_checks("runs-row", "--all", self.all_path, "--seal-digests", self.sd)
+        self.assertEqual(out["row"]["seal_check_form"], "resent")
+        self.assertTrue(out["row"]["seal_request_digests"]["continuity-core"]["equal"])
+        self.assertNotIn("seal_check_form", out["judgement_missing"])
+        self.assertNotIn("seal_request_digests", out["judgement_missing"])
+
+    def test_a_judgement_claiming_the_form_is_refused(self):
+        for claim in ({"seal_check_form": "fresh"}, {"seal_check_form": "resent"},
+                      {"seal_request_digests": {}}):
+            j = self.write("j.json", claim)
+            out = self.run_checks("runs-row", "--all", self.all_path, "--seal-digests", self.sd,
+                                  "--judgement", j, want=3)
+            self.assertIn("measured", out["reason"])
+
+    def test_without_digests_the_daily_row_names_them_missing(self):
+        out = self.run_checks("runs-row", "--all", self.all_path)
+        self.assertIn("seal_request_digests", out["judgement_missing"])
+        self.assertIn("seal_check_form", out["judgement_missing"])
+
+    def test_a_could_not_run_digest_output_is_refused(self):
+        bad = self.write("bad.json", {"status": "could_not_run", "reason": "x"})
+        self.run_checks("runs-row", "--all", self.all_path, "--seal-digests", bad, want=3)
