@@ -865,11 +865,44 @@ def _seal_signature(obj, role):
     return obj, sig
 
 
+def _proxy_post_answer(ctx, path, route, role):
+    """The registry's answer to one write, bare or as `1f916-proxy post ROUTE`
+    prints it (`== post ROUTE`, `http: 201`, the body, `== done`), which is the
+    only form a routine's writes come back in (W52 line 1).
+
+    The framing is matched whole: one header, one 2xx status, one line of JSON,
+    one closing mark. Anything else could not be read, and is said so rather
+    than searched for something that parses."""
+    data = ctx.read_file(path, role)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CouldNotRun("%s is not UTF-8: %s" % (role, path))
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    if lines and lines[0].startswith("== "):
+        if lines[0] != "== post %s" % route:
+            raise CouldNotRun("%s is the output of another command: %r (%s)"
+                              % (role, lines[0][:80], path))
+        if len(lines) != 4 or lines[3] != "== done":
+            raise CouldNotRun("%s is not one whole `1f916-proxy post` output: %s" % (role, path))
+        if not re.match(r"^http: 2[0-9][0-9]$", lines[1]):
+            raise CouldNotRun("%s was not accepted: %r (%s)" % (role, lines[1][:80], path))
+        text = lines[2]
+    try:
+        answer = json.loads(text)
+    except ValueError as e:
+        raise CouldNotRun("%s is not JSON: %s (%s)" % (role, path, e))
+    if not isinstance(answer, dict):
+        raise CouldNotRun("%s is not a JSON object: %s" % (role, path))
+    return answer
+
+
 def cmd_seal_digests(ctx, args):
     """W51 line 2: measure each seal-check the run sent instead of judging it.
 
     Per --set LABEL GET BODY [RESPONSE]: GET is the GET /api/seals body the run
-    read, BODY the seal-check body it POSTed, RESPONSE the registry's answer.
+    read, BODY the seal-check body it POSTed, RESPONSE the registry's answer, bare
+    or as `1f916-proxy post` printed it.
     A scheduled run holds no signer, so a body whose signature equals the
     stored one byte for byte is a re-send: `form` is derived, never claimed,
     and `differs` (a body that is not the stored signature) is a finding."""
@@ -895,8 +928,8 @@ def cmd_seal_digests(ctx, args):
                 "outbound_body_sha256": sha256_hex(body_bytes),
                 "equal": get_sig == out_sig}
         if len(item) == 4:
-            resp = ctx.read_json(item[3], "seal-check response")
-            cell["check_id"] = resp.get("id") if isinstance(resp, dict) else None
+            cell["check_id"] = _proxy_post_answer(
+                ctx, item[3], "/api/seal", "seal-check response").get("id")
         sets[label] = cell
     if not sets:
         raise UsageError("give at least one --set LABEL GET BODY [RESPONSE]")
@@ -3733,6 +3766,40 @@ def cmd_runs_chain(ctx, args):
             "chained": links > 0}
 
 
+MODEL_CHECK_FIELDS = ("configured", "record_model", "equal", "action")
+
+
+def _model_outcome(block, answer, claim):
+    """What became of a measured model check: `agree`, `blocked` or `unknown`
+    from the measurement alone, and `sent` or `withheld` when the action was
+    `correct`. `sent` is read off the registry's answer; `withheld` is the
+    run's own reason. A difference that is due a public correction and carries
+    neither is a step that was skipped, and the row says so by not building."""
+    action = block.get("action")
+    if claim is not None:
+        if not isinstance(claim, dict) or list(claim) != ["withheld"] or \
+                not isinstance(claim["withheld"], str) or not claim["withheld"].strip():
+            raise CouldNotRun("model_correction may hold only `withheld`, the reason in words: "
+                              "a correction that was sent is read from --model-response")
+    if answer is not None and claim is not None:
+        raise CouldNotRun("the model correction is both sent (--model-response) and withheld")
+    if action != "correct":
+        if answer is not None or claim is not None:
+            raise CouldNotRun("the model check measured action %r, which is due no correction, "
+                              "and one is recorded as sent or withheld" % (action,))
+        return {"none": "agree", "blocked": "blocked"}.get(action, "unknown")
+    if answer is not None:
+        if answer.get("model") != block.get("configured"):
+            raise CouldNotRun("the registry answered the model correction with model %r, not "
+                              "the configured %r" % (answer.get("model"), block.get("configured")))
+        return "sent"
+    if claim is not None:
+        return "withheld"
+    raise CouldNotRun("the model check measured a difference that is due a public correction: "
+                      "pass --model-response, the registry's answer to it, or say why not in "
+                      "the judgement as model_correction {withheld: <reason>} (W52 line 2)")
+
+
 def cmd_runs_row(ctx, args):
     """Assemble the mechanical blocks of a runs row from an `all` output (or,
     for the evening board routine, from its pin-verify and manifest outputs),
@@ -3815,6 +3882,28 @@ def cmd_runs_row(ctx, args):
         row["seal_request_digests"] = sd.get("seal_request_digests")
         row["seal_check_form"] = sd.get("seal_check_form")
         produced["seal_request_digests"] = sorted(row["seal_request_digests"] or {})
+    model_measured, model_answer = False, None
+    if args.model_response and not args.model_check:
+        raise UsageError("--model-response is read beside --model-check")
+    if args.model_check:
+        mc = ctx.read_json(args.model_check, "model output")
+        if not isinstance(mc, dict) or mc.get("check") != "model":
+            raise CouldNotRun("--model-check is not a `model` output: %s" % args.model_check)
+        if mc.get("status") != "ok":
+            # Its own cell, as a docket that could not run has: never a match.
+            row["model_check"] = {"outcome": "could not run", "reason": mc.get("reason")}
+            absent["model_check"] = "model: %s" % (mc.get("reason") or mc.get("status"))
+        else:
+            row["model_check"] = dict((k, mc.get(k)) for k in MODEL_CHECK_FIELDS)
+            row["model_check"]["correction"] = mc.get("correction")
+            model_measured = True
+            absent.pop("model_check", None)
+        produced["model_check"] = sorted(set(row["model_check"]) | {"outcome", "previous"})
+        if args.model_response:
+            if not model_measured:
+                raise CouldNotRun("--model-response beside a model check that could not run")
+            model_answer = _proxy_post_answer(ctx, args.model_response, "/api/model",
+                                              "model correction response")
     if args.docket:
         docket = ctx.read_json(args.docket, "docket output")
         if not isinstance(docket, dict):
@@ -3870,6 +3959,13 @@ def cmd_runs_row(ctx, args):
                 "report the disagreement in a field of your own."
                 % ", ".join(clash))
         _deep_merge(row, judgement)
+    if model_measured:
+        # After the merge, because why a due correction was withheld is the
+        # run's to say; that it was due is not.
+        row["model_check"]["outcome"] = _model_outcome(
+            row["model_check"], model_answer, judgement.get("model_correction"))
+        if model_answer is not None:
+            row["model_check"]["previous"] = model_answer.get("previous")
     row["written_at"] = iso(written_at)
     # A window that leads with words cannot be dated by the audit's tally
     # (W42 line 25); the builder puts its own date in front and keeps the words.
@@ -4475,9 +4571,14 @@ def build_parser():
     s.add_argument("--prev-row", help="the newest earlier runs row of the same kind, as a read_db file")
     s.add_argument("--seal-digests", help="a `seal-digests` output as a file: the row's "
                    "seal_request_digests and seal_check_form, measured")
+    s.add_argument("--model-check", help="a `model` output as a file: the row's model_check, "
+                   "measured, with its outcome")
+    s.add_argument("--model-response", help="the registry's answer to the POST /api/model that "
+                   "check called for, bare or as 1f916-proxy printed it")
     s = sub.add_parser("seal-digests", parents=[common_parser()])
     s.add_argument("--set", action="append", nargs="+", metavar="ARG",
-                   help="LABEL GET BODY [RESPONSE]: one seal-check the run sent (repeatable)")
+                   help="LABEL GET BODY [RESPONSE]: one seal-check the run sent (repeatable); "
+                   "RESPONSE bare or as 1f916-proxy printed it")
     s = sub.add_parser("runs-chain", parents=[common_parser()])
     s.add_argument("--dir", required=True, help="a read_db out_dir holding runs/")
     s.add_argument("--kind", required=True, choices=list(CHAIN_KINDS))

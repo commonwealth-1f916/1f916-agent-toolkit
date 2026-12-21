@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""witness-pre-commit -- refuse to publish a witness file a power cut damaged.
+
+Installed on the witness host as `.git/hooks/pre-commit` of the witness
+repository, whose hourly run does `git add -A; git commit; git push`. It reads
+the STAGED bytes of every added or changed `witness-state/*.jsonl` and refuses
+the commit when one holds a NUL byte, holds a line that is not a JSON object, or
+does not end in a newline. A refusal makes `git commit` fail, which
+run-witness.sh already logs as a failed step and alerts on, and nothing is
+published until someone repairs the file.
+
+It changes no file, reads no working-tree byte, uses no network, and prints the
+path, the line number and the reason, never the line. Exit 0 to let the commit
+through, 1 to refuse it; a check that could not run refuses too.
+
+It covers damage, not honesty: a well-formed line that is wrong passes, and
+`git commit --no-verify` or a rebase does not run it.
+"""
+
+import json
+import subprocess
+import sys
+
+PREFIX, SUFFIX = "witness-state/", ".jsonl"
+
+
+def git(*args):
+    return subprocess.run(("git",) + args, stdout=subprocess.PIPE, check=True).stdout
+
+
+def fault(data):
+    """The first reason these bytes are not a whole JSONL file, or None."""
+    if b"\0" in data:
+        at = data.index(b"\0")
+        return "line %d: %d NUL byte(s) in the file, the first here" % (
+            data.count(b"\n", 0, at) + 1, data.count(b"\0"))
+    if data and not data.endswith(b"\n"):
+        return "line %d: the last line has no newline" % (data.count(b"\n") + 1)
+    for n, line in enumerate(data.split(b"\n")[:-1], 1):
+        try:
+            whole = isinstance(json.loads(line.decode("utf-8")), dict)
+        except ValueError:
+            whole = False
+        if not whole:
+            return "line %d: not a JSON object" % n
+    return None
+
+
+def main():
+    try:
+        names = git("diff", "--cached", "--name-only", "--no-renames",
+                    "--diff-filter=d", "-z").split(b"\0")
+        paths = [p for p in (n.decode("utf-8", "surrogateescape") for n in names)
+                 if p.startswith(PREFIX) and p.endswith(SUFFIX)]
+        bad = [(p, why) for p, why in ((p, fault(git("show", ":" + p))) for p in paths) if why]
+    except (OSError, subprocess.CalledProcessError) as e:
+        print("witness-pre-commit: could not run, commit refused: %s" % e, file=sys.stderr)
+        return 1
+    for path, why in bad:
+        print("witness-pre-commit: commit refused: %s %s" % (ascii(path), why), file=sys.stderr)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

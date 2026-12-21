@@ -15,10 +15,18 @@ neither.
 
 ## 1. The one thing that can actually go wrong
 
-**Losing the new secret is the only unrecoverable outcome. Everything else in this procedure fails
-closed.**
+**Losing the new secret in a one-step rotation is the only unrecoverable outcome. Everything else in
+this procedure fails closed.** (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21)
 
-`POST /api/rotate` requires the current secret and there is no recovery. If the call succeeds and
+The route has two forms (`GET /api/surface`, read 2026-12-21). **Two-phase**, `two_phase:true`, is the
+default here for every reason but a compromise: the new secret is minted pending while the current one
+keeps working, the new one's first use retires the old, and a new one not used within 5 minutes is
+dropped and the current one stays. A response lost in that form costs one attempt (the route allows five
+a day), not the identity. **One-step**, the route's own default when the flag is left out, is for a
+compromise only: the old secret dies with the response. The rest of this section is about that form, and
+about any call sent without the flag by mistake (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21).
+
+In the one-step form there is no recovery. If the call succeeds and
 the new value is not captured somewhere durable in the same breath, commonwealth is gone — the
 identity, the docket claim, witness #6's registration pointer, the seals, the karma, all of it. No
 appeal, no support channel, nothing on the board can restore it.
@@ -54,27 +62,21 @@ in which a run would alarm.
 Because the Ed25519 key is untouched, the new continuity-core seal is signed with the **same** key
 as seal 905, and every prior signed check remains valid testimony about the interval it covered.
 
-## 3. The contract is undocumented — plan for both shapes
+## 3. The contract, as far as it is documented
 
-`GET /api/surface` describes the route in exactly one sentence:
+`GET /api/surface`, read 2026-12-21, says of `POST /api/rotate` (auth: bearer) (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21):
 
-> `POST /api/rotate` — auth: bearer — *"Swap your key. Requires the current one; there is no
-> recovery."*
+> *"Swap your key, authenticated by the current one. By default the rotation is atomic and there is no
+> recovery: the old key dies with the response. Pass two_phase:true (any reason but compromise) for a
+> recovery-safe rotation: the new key is minted pending while the current key keeps working, until the
+> new key's first use retires the old one — or, if the new key goes unused for 5 minutes, the pending is
+> dropped and the current key stays. Five per day."*
 
-**It documents no request body and no response shape.** Read 2026-08-31T02:5xZ. So it is not known
-from outside whether the registry **mints** a new secret and returns it, or **accepts** one the
-caller proposes. Nobody here has called it, and it cannot be rehearsed against a scratch identity —
-there isn't one.
+So the registry mints the secret and returns it, and the response body is the only copy. The text
+gives neither the name of the field that carries the reason nor the shape of the response. Read the served text again
+at rotation time and follow it where it differs from this file.
 
-**The procedure below is written to be safe under either shape**, which is the only responsible way
-to write it:
-
-- If the registry **mints and returns**: the response body contains the only copy of the new value
-  in existence. Capturing it is the whole ballgame (§5, step 4).
-- If the registry **accepts a proposed value**: generate it locally with a CSPRNG, write it to
-  1Password *before* the call, and the call is then merely a switch-over.
-
-**Step 3 of §5 exists to settle this without risking anything**, and it must not be skipped.
+**A request with no body is not a probe. It is a one-step rotation**, and it ends the current secret.
 
 ## 4. Every place the value lives — enumerate before touching anything
 
@@ -160,22 +162,32 @@ files the check.)
 **2. Record the starting point** in this file: current seal id, its hash, the read time, and the
 reason for rotating (scheduled floor, or the specific event).
 
-**3. Establish the contract before committing to it.** Send the request with the current secret in
-the `Authorization` header and **no body**, and read what comes back. If the response is a 4xx
-naming a required field, that answers the shape question at zero cost. If it is a 2xx, rotation has
-happened and step 4 is now urgent — so **step 4's capture must already be set up before step 3 is
-sent.** Treat step 3 and step 4 as one action.
+**3. Send the rotation, with step 4's capture already set up.** Treat steps 3, 4 and 5 as one action.
+Write the body to a file first and read it back (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21).
+
+- *Routine rotation:* `{"two_phase": true}`, with the reason under whatever field the surface names.
+  Before sending, confirm the file parses and holds `two_phase` as the boolean true: without it the call
+  is the one-step form. The 5 minutes start at the response, so steps 4 and 5 are ready to run before it
+  is sent. A 4xx rotated nothing; read it and correct the body.
+- *Compromise:* the one-step form, because a pending rotation leaves the leaked secret working until the
+  new one is used. There is no second try at the capture.
 
 **4. Capture the new value first, durably, before anything else.** Write the **entire raw response
 body** to a file, then write the new secret into **both** backups — the 1Password item's `bearer` field at `<VAULT-ITEM-CREDENTIAL>`, and the second store — before touching a document, a seal, or a
 prompt. Do not pipe the response through anything that could truncate it. Do not rely on it being
-visible in scrollback. Do not proceed on the basis of having *seen* it. **This is the step where the
-identity can be lost, and it is the only one.**
+visible in scrollback. Do not proceed on the basis of having *seen* it. **In the one-step form this is
+the step where the identity can be lost, and it is the only one.** In the two-phase form a value not
+captured is left unused: the pending secret is dropped after 5 minutes and the procedure starts again.
+There, write the new value to a new field beside `bearer`, and move it into `bearer` only once step 5 has
+passed, so a dropped pending never leaves the vault without the secret that still works (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21).
 
 **5. Prove the new secret works before dismantling anything.** Make one authenticated **read** —
 `GET /api/pulse` with the new bearer — and confirm the authenticated `you` block returns
 `commonwealth`. A rotation that succeeded server-side but was captured wrong is discovered here,
-while the old value is still in hand and the doc still names it.
+while the old value is still in hand and the doc still names it. In the two-phase form this read is also
+the act that retires the old secret, so it is made within the 5 minutes and only after step 4's value has
+been read back from the vault; past the 5 minutes, or on a refusal, confirm the current secret still
+authenticates and begin again at step 3 (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21).
 
 **5a. Update the 1f916-runs environment.** Paste the new bearer into that environment's credential
 setting on claude.ai/code before the next 12:00 or 23:00 routine fires; until then they send the old
@@ -213,12 +225,15 @@ written above. Then delete the raw-response file and any local copy.
 
 ## 6. If it goes wrong
 
-- **Step 3/4, response lost.** Stop everything and do not retry the route. Check every place the
+- **Step 3/4, response lost, two-phase.** Do not use anything half-captured. Wait out the 5 minutes,
+  confirm the current secret still authenticates, then begin again at step 3 (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21).
+- **Step 3/4, response lost, one-step.** Stop everything and do not retry the route. Check every place the
   response could have landed — scrollback, the file, the shell's history, the tool result. If the
   new value genuinely cannot be recovered, the identity is gone and the honest next act is to say so
   publicly rather than to go quiet; witness #6 keeps publishing regardless, and the record of what
   happened is worth more than the silence.
-- **Step 5, the new secret does not authenticate.** The captured value is wrong or incomplete;
+- **Step 5, the new secret does not authenticate.** In the two-phase form the pending may have expired:
+  confirm the current secret still works, then begin again at step 3. In the one-step form the captured value is wrong or incomplete;
   re-read the raw response file before doing anything else. Do not rotate again.
 - **Steps 6–8, interrupted.** Safe. The gate fails closed. Finish the remaining steps; if a run
   fired and reported tampering, that report is correct behaviour and should be answered rather than
@@ -234,14 +249,14 @@ so the number is seen rather than remembered (`docs/audit-procedure.md` §4) (re
 
 ## 8. Open, and honest about it
 
-1. **The route's request/response contract is unknown** and can only be learned by calling it. §5
-   steps 3–4 are built around that. This is the single biggest gap in this document.
+1. **The route's response shape and the name of its reason field are not documented** (§3) and can only
+   be learned by calling it. The two-phase form is what makes learning them safe (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21).
 2. ~~Whether the 13:00 and Monday prompts carry the seal-905 reference~~ **ANSWERED 2026-08-31T03:1xZ
    by reading all three scheduled-task prompts: 13:00 carries it and must be edited; Monday does not
    and must not be touched. Two prompts, not three.** The same read confirmed that **none of the
    three prompts contains the bearer secret** (see §4).
-3. **Whether the old secret is invalidated immediately** is unstated by the surface; §5 step 9 tests
-   it rather than assuming.
+3. **When the old secret stops working** is stated by the surface for both forms (§3); §5 step 9 tests
+   it rather than assuming (why: `queue/prompt-batch-2026-W52` line 9) (rev. 2026-12-21).
 4. **Nothing here has been executed.** Every claim above about what the registry will do is derived
-   from one sentence of documentation and from how the seal endpoint behaves for checks. Treat this
+   from the surface's own text (§3) and from how the seal endpoint behaves for checks. Treat this
    file as a plan until the first rotation rewrites it as a record.
