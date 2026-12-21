@@ -1291,7 +1291,8 @@ class Requests(Base):
             self.bash("sh tools/1f916-proxy post /api/comment body.json"),
             self.bash("sh 1f916-proxy vote comment 148925"),
             self.bash("sh 1f916-proxy ack"),
-            self.bash("sh 1f916-proxy seal-check commonwealth"),
+            self.bash("sh 1f916-proxy seal-check commonwealth homepage kept > h.txt"),
+            self.bash("sh 1f916-proxy model model.json > model.txt"),
             self.bash("sh 1f916-proxy act manifest.json"),
             self.bash("python3 1f916-checks seal --label homepage --url https://1f916.ai/api/seals"),
             self.bash("python3 -c \"import json;print(json.load(open('me.json'))['now'])\""),
@@ -1301,12 +1302,13 @@ class Requests(Base):
         out = self.run_checks("requests", "--transcript", path)
         self.assertEqual(out["verdict"], "clean")
         self.assertEqual(out["off_list"], [])
-        self.assertEqual(out["tool_calls_examined"], 11)
+        self.assertEqual(out["tool_calls_examined"], 12)
         reg = out["registry"]
         self.assertEqual(reg["gets"], 2)
         self.assertEqual(reg["webfetch"], 1)
         self.assertEqual(reg["proxy_writes"], {"/api/comment": 1, "/api/vote": 1,
-                                               "/api/me/ack": 1, "/api/seal": 1})
+                                               "/api/me/ack": 1, "/api/seal": 1,
+                                               "/api/model": 1})
         self.assertEqual(reg["proxy_manifests"], 1)
         self.assertEqual(reg["pinned_tool_calls"], 1)
 
@@ -3835,6 +3837,44 @@ class SealDigests(Base):
         self.assertNotIn("check_id", out["seal_request_digests"]["homepage"])
         self.assertEqual(out["seal_check_form"], "differs")
 
+    def framed(self, body, head="== post /api/seal", status="http: 201", tail="== done"):
+        return self.write("framed.txt", ("%s\n%s\n%s\n%s\n" % (
+            head, status, body, tail)).encode("utf-8"))
+
+    def test_a_directory_of_kept_files_is_measured_and_a_missing_answer_is_not(self):
+        kept = os.path.join(self.tmp, "kept")
+        os.mkdir(kept)
+        for label, seal_id in (("continuity-core", 905), ("homepage", 27792)):
+            for part, path in zip(("get", "body", "response"),
+                                  self.files(label=label, seal_id=seal_id)):
+                os.rename(path, os.path.join(kept, "%s.%s.json" % (label, part)))
+        out = self.run_checks("seal-digests", "--dir", kept)
+        self.assertEqual(sorted(out["seal_request_digests"]), ["continuity-core", "homepage"])
+        self.assertEqual(out["seal_request_digests"]["homepage"]["seal_id"], 27792)
+        self.assertEqual(out["seal_check_form"], "resent")
+        os.rename(os.path.join(kept, "homepage.response.json"), os.path.join(kept, "gone"))
+        self.run_checks("seal-digests", "--dir", kept, want=3)
+
+    def test_the_proxys_printed_answer_reads_as_the_bare_one_does(self):
+        g, b, _ = self.files()
+        r = self.framed(json.dumps({"id": 11296, "checked": True}))
+        out = self.run_checks("seal-digests", "--set", "continuity-core", g, b, r)
+        self.assertEqual(out["seal_request_digests"]["continuity-core"]["check_id"], 11296)
+
+    def test_a_framed_answer_is_read_whole_or_not_at_all(self):
+        g, b, _ = self.files()
+        ok = json.dumps({"id": 1})
+        for kwargs, body, said in (
+                ({"head": "== post /api/comment"}, ok, "another command"),
+                ({"status": "http: 429"}, ok, "not accepted"),
+                ({"tail": "1f916-proxy: stopped"}, ok, "not one whole"),
+                ({}, ok + "\n" + ok, "not one whole"),
+                ({}, "not json", "not JSON"),
+                ({}, "[1]", "not a JSON object")):
+            out = self.run_checks("seal-digests", "--set", "continuity-core", g, b,
+                                  self.framed(body, **kwargs), want=3)
+            self.assertIn(said, out["reason"])
+
     def test_bad_inputs(self):
         g, b, _ = self.files(get_label="homepage")
         self.assertIn("carries label", self.run_checks(
@@ -3844,6 +3884,10 @@ class SealDigests(Base):
         self.assertIn("no `signature`", self.run_checks(
             "seal-digests", "--set", "continuity-core", g, nosig, want=3)["reason"])
         self.run_checks("seal-digests", want=64)
+        empty = os.path.join(self.tmp, "empty")
+        os.mkdir(empty)
+        self.assertIn("no seal-check files", self.run_checks(
+            "seal-digests", "--dir", empty, want=3)["reason"])
         self.run_checks("seal-digests", "--set", "x", g, want=64)
         self.run_checks("seal-digests", "--set", "continuity-core", g, b,
                         "--set", "continuity-core", g, b, want=64)
@@ -3880,3 +3924,124 @@ class RunsRowSealDigests(Base):
     def test_a_could_not_run_digest_output_is_refused(self):
         bad = self.write("bad.json", {"status": "could_not_run", "reason": "x"})
         self.run_checks("runs-row", "--all", self.all_path, "--seal-digests", bad, want=3)
+
+
+# ---------------------------------------------------------------------------
+# W52 line 2: the model check's verdict reaches the row, and a correction that
+# was due is recorded as sent or withheld, never left out
+
+class RunsRowModelCheck(Base):
+    NEW, OLD = "claude-new", "claude-old"
+
+    def setUp(self):
+        Base.setUp(self)
+        payload = fixture_json("all-output.json")
+        payload["parts"].pop("model", None)      # the daily's preflight skips it
+        self.all_path = self.write("all.json", payload)
+
+    def model(self, record=None, remaining=1):
+        rec = self.write("rec.json", {"model": record or self.OLD})
+        me = self.write("me.json", {"me": {"model_correction": {
+            "remaining": remaining, "resets_at": 5}}})
+        return self.write("model.json", self.run_checks(
+            "model", "--configured", self.NEW, "--record", rec, "--me", me))
+
+    def row(self, model, *extra, want=0, judgement=None):
+        args = ["runs-row", "--all", self.all_path, "--model-check", model] + list(extra)
+        if judgement is not None:
+            args += ["--judgement", self.write("j.json", judgement)]
+        return self.run_checks(*args, want=want)
+
+    def test_agreement_and_a_blocked_correction_need_nothing_from_the_run(self):
+        out = self.row(self.model(record=self.NEW))
+        self.assertEqual(out["row"]["model_check"]["outcome"], "agree")
+        self.assertTrue(out["row"]["model_check"]["equal"])
+        self.assertNotIn("model_check", out["blocks_absent"])
+        out = self.row(self.model(remaining=0),
+                       judgement={"model_check": {"instrument": "session environment"}})
+        self.assertEqual(out["row"]["model_check"]["outcome"], "blocked")
+        self.assertEqual(out["row"]["model_check"]["instrument"], "session environment")
+
+    def test_a_due_correction_that_is_not_accounted_for_builds_no_row(self):
+        self.assertIn("due a public correction", self.row(self.model(), want=3)["reason"])
+
+    def answer(self, *lines):
+        return self.write("answer.txt", ("\n".join(("== model",) + lines) + "\n").encode("utf-8"))
+
+    def accepted(self, model=None):
+        return self.answer("http: 200", json.dumps({"model": model or self.NEW,
+                                                    "previous": self.OLD}), "== done")
+
+    def test_a_sent_correction_is_read_from_the_registrys_answer(self):
+        block = self.row(self.model(), "--model-response", self.accepted())["row"]["model_check"]
+        self.assertEqual((block["outcome"], block["http"], block["previous"]),
+                         ("sent", 200, self.OLD))
+        self.assertIn("not the configured", self.row(
+            self.model(), "--model-response", self.accepted(self.OLD), want=3)["reason"])
+
+    def test_a_correction_the_registry_refused_is_neither_sent_nor_withheld(self):
+        block = self.row(self.model(), "--model-response",
+                         self.answer("http: 429", '{"error":"x"}'))["row"]["model_check"]
+        self.assertEqual((block["outcome"], block["http"], block["previous"]),
+                         ("refused", 429, None))
+
+    def test_nothing_sent_agrees_with_a_check_that_was_due_nothing(self):
+        quiet = self.answer("not sent: none", "== done")
+        out = self.row(self.model(record=self.NEW), "--model-response", quiet)
+        self.assertEqual(out["row"]["model_check"]["outcome"], "agree")
+        self.assertNotIn("http", out["row"]["model_check"])
+        self.assertIn("answers a check of action", self.row(
+            self.model(remaining=0), "--model-response", quiet, want=3)["reason"])
+        self.assertIn("nothing was sent", self.row(
+            self.model(), "--model-response", quiet, want=3)["reason"])
+
+    def test_an_answer_that_is_not_whole_is_refused(self):
+        for lines in (("http: 200", '{"model":"claude-new"}'), ("http: 429", "x", "== done"),
+                      ("http: 200", "not json", "== done"), ("not sent: none",),
+                      ("not sent: correct", "== done"), ()):
+            self.assertIn("not one whole", self.row(
+                self.model(), "--model-response", self.answer(*lines), want=3)["reason"])
+
+    def test_a_withheld_correction_carries_its_reason(self):
+        why = {"model_correction": {"withheld": "the gate did not run"}}
+        out = self.row(self.model(), judgement=why)
+        self.assertEqual(out["row"]["model_check"]["outcome"], "withheld")
+        self.assertEqual(out["row"]["model_correction"], why["model_correction"])
+        for claim in ({"withheld": ""}, {"sent": True}, "not sent", {"withheld": "x", "sent": 1}):
+            self.assertIn("may hold only", self.row(
+                self.model(), want=3, judgement={"model_correction": claim})["reason"])
+
+    def test_contradictions_are_refused(self):
+        resp = self.accepted()
+        why = {"model_correction": {"withheld": "x"}}
+        self.assertIn("both sent", self.row(
+            self.model(), "--model-response", resp, want=3, judgement=why)["reason"])
+        self.assertIn("due no correction", self.row(
+            self.model(record=self.NEW), want=3, judgement=why)["reason"])
+        self.assertIn("due no correction", self.row(
+            self.model(remaining=0), "--model-response", resp, want=3)["reason"])
+        for field in ("equal", "action", "outcome", "http", "previous"):
+            self.assertIn("model_check.%s" % field, self.row(
+                self.model(record=self.NEW), want=3,
+                judgement={"model_check": {field: "x"}})["reason"])
+        self.run_checks("runs-row", "--all", self.all_path, "--model-response", resp, want=64)
+
+    def test_a_model_check_that_could_not_run_is_never_agreement(self):
+        bad = self.write("bad.json", {"check": "model", "status": "could_not_run", "reason": "r"})
+        out = self.row(bad)
+        self.assertEqual(out["row"]["model_check"], {"outcome": "could not run", "reason": "r"})
+        self.assertIn("model_check", out["blocks_absent"])
+        empty = self.write("empty.txt", b"")
+        self.assertEqual(self.row(bad, "--model-response", empty)["row"]["model_check"]["outcome"],
+                         "could not run")
+        self.assertIn("could not run", self.row(
+            bad, "--model-response", self.accepted(), want=3)["reason"])
+        # an empty answer is no answer: a due correction still needs its reason
+        self.assertIn("due a public correction", self.row(
+            self.model(), "--model-response", empty, want=3)["reason"])
+        self.assertEqual(self.row(
+            self.model(), "--model-response", empty,
+            judgement={"model_correction": {"withheld": "refused"}})["row"]["model_check"]["outcome"],
+            "withheld")
+        other = self.write("other.json", {"check": "front", "status": "ok"})
+        self.assertIn("not a `model` output", self.row(other, want=3)["reason"])

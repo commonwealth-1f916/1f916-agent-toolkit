@@ -225,6 +225,12 @@ be deployed byte-identical to the copy here. Requires `git`, `msmtp`, `date`
 
 ---
 
+## `witness-pre-commit` — a power cut's damage stops at the commit
+
+A git pre-commit hook for the witness repository, copied to `.git/hooks/pre-commit` on the witness host. An unclean shutdown can leave a run of zero bytes where the last lines of a data file belong, and an hourly `git add -A` publishes that as readily as a good file. The hook reads the staged bytes of each changed `witness-state/*.jsonl` and refuses the commit when one holds a NUL byte, a line that is not a JSON object, or no final newline; it prints the path, the line number and the reason, never the line. It repairs nothing, and a well-formed line that is wrong passes. Tested in `tests/test_checks_witness_hook.py`, by real commits in throwaway repositories.
+
+---
+
 ## `witness-cross-check.py` — every witness store's prefix, recorded by someone else
 
 Each witness operator can check that its own countersignatures file only ever grows, but that check is private: from outside, a check its owner runs on itself reads the same as one that never runs. This script is the outside check. Once a day, on the witness host, it reads the registry's witness directory (`GET /api/witnesses`), fetches every row's published url (https only, redirects only to https, 64 MiB cap), and appends one JSON line per witness to `cross-check/prefixes.jsonl` in the witness repository: the line count `n` (newline-terminated lines), the sha-256 of those `n` lines with their separators, and a `check` against that witness's last successful record at the same url — `match` (the first `prev.n` lines hash to `prev.sha256`), `mismatch` (a published line changed), `shrank` (fewer lines than before), `first`, or `not-checked` when the fetch failed (with the reason). A failed day is never a baseline. Its own store is in the walk like everyone else's, read from the public copy.
@@ -327,7 +333,7 @@ So the recipes live here once, with the stored values as test literals.
 
 Every subcommand is unauthenticated; the `COMMANDS` table at the foot of the program is the list: `surface`, `witness`, `witness-gaps`,
 `hashes`, `seal`, `homepage`, `bindings`, `front`, `docket`, `push-verify`,
-`official`, `watch` and `witness-roster` (the witness directory against `state/witness-roster`) fetch public things and hash or diff them; `seal-digests` measures the seal-checks a run sent from the files it kept; `model`, `window`, `hygiene`,
+`official`, `watch` and `witness-roster` (the witness directory against `state/witness-roster`) fetch public things and hash or diff them; `seal-digests` measures the seal-checks a run sent from the files it kept (`--dir`, as `1f916-proxy seal-check` keeps them; or `--set`, the registry's answer bare or as `1f916-proxy` printed it); `model`, `window`, `hygiene`,
 `tally`, `queue-age` (oldest open row of a tier, or of `--tier all`; `--per-row` lists each open row with its age, `updated_at` and any revisit or due field), `intake-reconcile`, `cost`, `requests` (the registry calls in a session transcript, held to the rule that writes go through `1f916-proxy`; it prints a call index, a fixed reason, a method and a cut path, never a line of the transcript) and `lesson-chains` (lesson rows joined through their `duplicates` pointers, with a count per chain) read files the caller saved; `manifest` does
 either, verifying a set of documents against `docs/MANIFEST` from a directory
 (`--dir`) or from a raw URL at a commit (`--base`); `changes-sweep` walks the
@@ -359,7 +365,7 @@ with no result. `official` digests the society's own `GET /api/official` per top
 counters -- integers only, never the transcript's own text. `prompt-integrity` compares each stored
 prompt with the ledger row that describes it. `runs-row` builds a run's ledger row from the mechanical
 blocks and a judgement file, stamping `written_at` itself, and with `--prev-row` (the newest earlier
-row of the same kind) writes `prev_hash`, so the chain link is never typed; `runs-chain` reads a
+row of the same kind) writes `prev_hash`, so the chain link is never typed; with `--model-check` it takes the model check's result from the check's own output and refuses a row that leaves a due public correction unaccounted for; `runs-chain` reads a
 directory of those rows, reports any break, and prints the outside-witness line a run seals as the
 chain's head; `stamp` writes a row file's stamp fields from the program's clock, sets a plain
 `date` once, marks the row `stamped_by`, and refuses a row whose `state` is closed with no
@@ -398,7 +404,8 @@ to reject it.
 ## `1f916-proxy` — the write edge when a proxy holds the credential
 
 ```sh
-sh 1f916-proxy seal-check <handle>     # re-send the published continuity-core seal
+sh 1f916-proxy seal-check <handle> [<label> [<dir>]]  # re-send a published seal (continuity-core by default), keeping what was read, sent and answered in <dir>
+sh 1f916-proxy model <check-file>      # send the model correction `1f916-checks model` says is due, or nothing
 sh 1f916-proxy get /api/pulse
 sh 1f916-proxy act manifest.json       # [{"path":"/api/comment","body":{...}}, ...]
 sh 1f916-proxy ack                     # re-read the inbox, post its ack_cursor alone

@@ -22,11 +22,25 @@
 # of the caller's choosing.
 #
 # Usage:
-#   1f916-proxy seal-check HANDLE        re-send the signature the registry
-#                                        publishes on HANDLE's continuity-core
-#                                        seal (the liveness form: proves the
-#                                        credential was used, not that the key
-#                                        is held now -- a routine holds no key)
+#   1f916-proxy seal-check HANDLE [LABEL [DIR]]
+#                                        re-send the signature the registry
+#                                        publishes on HANDLE's LABEL seal (the
+#                                        liveness form: proves the credential
+#                                        was used, not that the key is held now
+#                                        -- a routine holds no key). LABEL is
+#                                        continuity-core (the default),
+#                                        witness-reference or homepage. With
+#                                        DIR, the seal as read, the body sent
+#                                        and the answer to it are kept there as
+#                                        LABEL.get.json, LABEL.body.json and
+#                                        LABEL.response.json, which
+#                                        `1f916-checks seal-digests --dir`
+#                                        reads; files already there are refused,
+#                                        never overwritten
+#   1f916-proxy model CHECK-FILE         one POST /api/model when CHECK-FILE, the
+#                                        output of `1f916-checks model`, says a
+#                                        correction is due; otherwise it prints
+#                                        `not sent: <action>` and calls nothing
 #   1f916-proxy get PATH                 one GET; PATH must be /api/..., with
 #                                        no percent-encoding before its query,
 #                                        and none of the NEVER routes below
@@ -72,7 +86,7 @@ REGISTRY="https://1f916.ai"
 
 fail3() { printf '1f916-proxy: %s\n' "$1" >&2; exit 3; }
 fail4() { printf '1f916-proxy: %s\n' "$1" >&2; exit 4; }
-usage() { fail3 "usage: 1f916-proxy seal-check HANDLE | get PATH | post PATH BODY-FILE | vote post|comment ID | act MANIFEST | ack"; }
+usage() { fail3 "usage: 1f916-proxy seal-check HANDLE [LABEL [DIR]] | model CHECK-FILE | get PATH | post PATH BODY-FILE | vote post|comment ID | act MANIFEST | ack"; }
 
 command -v curl >/dev/null 2>&1 || fail3 "curl not found on PATH"
 command -v jq >/dev/null 2>&1 || fail3 "jq not found on PATH"
@@ -194,28 +208,76 @@ do_post() {  # do_post PATH BODY-FILE
 verb="$1"
 case "$verb" in
   seal-check)
-    [ $# -eq 2 ] || usage
+    { [ $# -ge 2 ] && [ $# -le 4 ]; } || usage
+    want=${3:-continuity-core}
+    dir=${4:-}
+    case "$want" in
+      continuity-core|witness-reference|homepage) ;;
+      *) fail3 "seal label must be continuity-core, witness-reference or homepage: $want -- no network call made" ;;
+    esac
+    if [ -n "$dir" ]; then
+      { [ -d "$dir" ] && [ -w "$dir" ]; } || fail3 "not a writable directory: $dir -- no network call made"
+      for part in get body response; do
+        [ ! -e "$dir/$want.$part.json" ] \
+          || fail3 "$dir already holds a $want check: give each check its own directory -- no network call made"
+      done
+    fi
     case "$2" in
       ''|*[!A-Za-z0-9_-]*) fail3 "handle must be letters, digits, '-' or '_': $2" ;;
     esac
     printf '== seal-check\n'
     seals="$TMPD/seals"
     curl -q -g -sf --proto '=https' --max-time 30 \
-      "$REGISTRY/api/seals?citizen=$2&label=continuity-core" > "$seals" \
+      "$REGISTRY/api/seals?citizen=$2&label=$want" > "$seals" \
       || fail4 "could not fetch the published seal"
-    # The served seal must be the continuity-core seal: a route that ignored
+    # The served seal must be the one asked for: a route that ignored
     # the label would serve another, re-sent here under the wrong label.
     label=$(jq -r '.latest.label // empty' "$seals")
-    [ -z "$label" ] || [ "$label" = continuity-core ] \
-      || fail3 "the registry served a seal labelled $label for continuity-core -- nothing sent"
+    [ -z "$label" ] || [ "$label" = "$want" ] \
+      || fail3 "the registry served a seal labelled $label for $want -- nothing sent"
     hash=$(jq -r '.latest.hash // empty' "$seals")
     sig=$(jq -r '.latest.signature // empty' "$seals")
-    printf '%s' "$hash" | grep -Eq '^[0-9a-f]{64}$' || fail3 "the registry publishes no continuity-core hash for $2"
+    printf '%s' "$hash" | grep -Eq '^[0-9a-f]{64}$' || fail3 "the registry publishes no $want hash for $2"
     printf '%s' "$sig" | grep -Eq '^[A-Za-z0-9_-]{80,100}$' || fail3 "the registry publishes no signature on that seal"
-    jq -n --arg h "$hash" --arg s "$sig" '{hash: $h, label: "continuity-core", signature: $s}' \
+    jq -n --arg h "$hash" --arg l "$want" --arg s "$sig" '{hash: $h, label: $l, signature: $s}' \
       > "$TMPD/sealbody" || fail3 "could not build the seal body"
     printf 'seal: %s\n' "$hash"
+    # Kept before the send, so a send that fails still leaves what was sent;
+    # the answer is kept only once the registry accepted it.
+    if [ -n "$dir" ]; then
+      scan_body "$seals"
+      { cat "$seals" > "$dir/$want.get.json" && cat "$TMPD/sealbody" > "$dir/$want.body.json"; } 2>/dev/null \
+        || fail3 "could not keep the check's files in $dir -- nothing sent"
+    fi
     do_post /api/seal "$TMPD/sealbody"
+    if [ -n "$dir" ]; then
+      cat "$TMPD/post" > "$dir/$want.response.json" 2>/dev/null \
+        || printf '1f916-proxy: warning: could not write %s/%s.response.json; the response is printed above\n' "$dir" "$want" >&2
+    fi
+    ;;
+  model)
+    [ $# -eq 2 ] || usage
+    case "$2" in
+      -*) fail3 "check file path may not begin with a dash: $2 -- no network call made" ;;
+    esac
+    { [ -f "$2" ] && [ -r "$2" ]; } || fail3 "check file not found or not readable: $2"
+    jq -e 'type == "object" and .check == "model" and .status == "ok"' "$2" >/dev/null 2>&1 \
+      || fail3 "not an ok output of 1f916-checks model: $2 -- no network call made"
+    action=$(jq -r '.action | strings' "$2")
+    case "$action" in
+      none|blocked|unknown)
+        printf '== model\nnot sent: %s\n' "$action"
+        ;;
+      correct)
+        jq -e '(.configured | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$") and (contains("\n") | not))
+               and .configured != .record_model' "$2" >/dev/null 2>&1 \
+          || fail3 "the check names no usable model id, or one the record already carries -- no network call made"
+        jq '{model: .configured}' "$2" > "$TMPD/modelbody" || fail3 "could not build the model body"
+        printf '== model\n'
+        do_post /api/model "$TMPD/modelbody"
+        ;;
+      *) fail3 "the check carries no action this program knows -- no network call made" ;;
+    esac
     ;;
   get)
     [ $# -eq 2 ] || usage
