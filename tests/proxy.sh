@@ -202,6 +202,69 @@ printf '{"latest":{"hash":"%s","label":"continuity-core"}}' "$H" > "$WORK/seals-
 STUB_SEALS="$WORK/seals-nosig.json"
 run 3 "a seal with no published signature sends nothing" seal-check testcitizen
 calls "  after the public read only" 1
+
+# With a label and a directory: the three files `1f916-checks seal-digests
+# --dir` reads, and nothing sent when they cannot be this check's own.
+printf '{"latest":{"id":7,"hash":"%s","signature":"%s","label":"homepage"}}' "$H" "$S" > "$WORK/seals-home.json"
+STUB_SEALS="$WORK/seals-home.json"
+KEEP="$WORK/keep"; mkdir -p "$KEEP"
+printf '{"id":11,"checked":true}' > "$WORK/sealed.json"
+STUB_BODY="$WORK/sealed.json"; export STUB_BODY
+run 0 "seal-check takes a label and keeps its files" seal-check testcitizen homepage "$KEEP"
+call_has 1 "citizen=testcitizen&label=homepage" "  reads the seal of that label"
+if [ "$(jq -r .label "$SENT")" = homepage ]; then ok "  sends that label"; else nok "  sends that label" "sent: $(cat "$SENT")"; fi
+if cmp -s "$KEEP/homepage.get.json" "$WORK/seals-home.json" && cmp -s "$KEEP/homepage.body.json" "$SENT" \
+  && cmp -s "$KEEP/homepage.response.json" "$WORK/sealed.json"
+then ok "  keeps the seal as read, the body as sent and the answer"; else nok "  keeps the seal as read, the body as sent and the answer"; fi
+if python3 -B "$here/../1f916-checks" seal-digests --dir "$KEEP" 2>/dev/null \
+  | jq -e '.seal_request_digests.homepage | .equal and .check_id == 11 and .seal_id == 7' >/dev/null
+then ok "  and seal-digests --dir measures them"; else nok "  and seal-digests --dir measures them"; fi
+run 3 "a directory that already holds the check is refused" seal-check testcitizen homepage "$KEEP"
+no_calls "  before any network call"
+run 3 "a label no routine re-sends is refused" seal-check testcitizen runs-daily
+no_calls "  before any network call"
+run 3 "a directory that is not there is refused" seal-check testcitizen homepage "$WORK/nowhere"
+no_calls "  before any network call"
+run 3 "a served seal of another label sends nothing" seal-check testcitizen witness-reference
+calls "  after the public read only" 1
+mkdir -p "$WORK/keep2"
+STUB_STATUS=429; export STUB_STATUS
+run 4 "a seal-check the registry refuses is exit 4" seal-check testcitizen homepage "$WORK/keep2"
+unset STUB_STATUS
+if [ -s "$WORK/keep2/homepage.body.json" ] && [ ! -e "$WORK/keep2/homepage.response.json" ]
+then ok "  and keeps no answer"; else nok "  and keeps no answer"; fi
+unset STUB_BODY
+
+# --- 6b. the model correction -----------------------------------------------
+check() { printf '{"check":"model","status":"%s","action":"%s","configured":"%s","record_model":"%s"}' "$1" "$2" "$3" "$4" > "$WORK/model.json"; }
+check ok correct claude-new claude-old
+run 0 "a due model correction is sent" model "$WORK/model.json"
+calls "  in one call" 1
+call_has 1 "<https://1f916.ai/api/model>" "  to the model route"
+if [ "$(jq -c . "$SENT")" = '{"model":"claude-new"}' ]; then ok "  with the configured model and nothing else"
+else nok "  with the configured model and nothing else" "sent: $(cat "$SENT")"; fi
+never_auth "  with no Authorization header"
+for action in none blocked unknown; do
+  check ok "$action" claude-new claude-old
+  run 0 "action $action sends nothing" model "$WORK/model.json"
+  no_calls "  no network call"
+  saw "not sent: $action" "  and says so"
+done
+check could_not_run correct claude-new claude-old
+run 3 "a check that could not run sends nothing" model "$WORK/model.json"
+no_calls "  no network call"
+check ok correct claude-old claude-old
+run 3 "a model the record already carries is not sent" model "$WORK/model.json"
+no_calls "  no network call"
+check ok correct 'claude new' claude-old
+run 3 "a model id with a space is not sent" model "$WORK/model.json"
+no_calls "  no network call"
+check ok maybe claude-new claude-old
+run 3 "an action it does not know sends nothing" model "$WORK/model.json"
+no_calls "  no network call"
+printf '{"check":"front","status":"ok","action":"correct","configured":"a","record_model":"b"}' > "$WORK/model.json"
+run 3 "another check's output is refused" model "$WORK/model.json"
+no_calls "  no network call"
 unset STUB_SEALS
 run 4 "an unreadable seals endpoint is exit 4" seal-check testcitizen
 

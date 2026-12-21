@@ -151,6 +151,12 @@ mutant 'reads may reach a NEVER route'       's|^      fail3 "read path is a rou
 mutant 'reads may carry a percent-encoding'  's|^    \*%\*) fail3 "read path carries a percent-encoding.*$|    *%*) ;;|' proxy
 mutant 'a secret-shaped response is printed' 's|^    0) fail4 "response withheld: it carries a string shaped like a 1f916 secret.*$|    0) ;;|' proxy
 mutant 'a seal of another label is re-sent'  's#^      || fail3 "the registry served a seal labelled.*$#      || :#' proxy
+mutant 'any seal label may be re-sent'       's|^      \*) fail3 "seal label must be.*$|      *) ;;|' proxy
+mutant 'an earlier check is overwritten'     's|^        \[ ! -e "\$dir/\$want.\$part.json" \] .*$|        : \\|' proxy
+mutant 'a refused seal-check keeps an answer' 's|^    do_post /api/seal "\$TMPD/sealbody"$|    [ -z "$dir" ] \|\| : > "$dir/$want.response.json"; do_post /api/seal "$TMPD/sealbody"|' proxy
+mutant 'a model check that failed is sent'   's| and .status == "ok"||' proxy
+mutant 'an undue model correction is sent'   's/^      none|blocked|unknown)$/      x)/; s/^      correct)$/      *)/' proxy
+mutant 'any text is sent as a model id'      's|test("^\[A-Za-z0-9\]\[A-Za-z0-9._:-\]{0,99}\$")|true|' proxy
 mutant 'an Authorization header is sent'     's|-H .Content-Type: application/json.|-H "Authorization: Bearer x" -H "Content-Type: application/json"|' proxy
 mutant 'a manifest is not checked whole'     's|^      check_write_path "\$(jq -r ".\[\$i\].path" "\$manifest")"$|      :|' proxy
 mutant 'the ack may ride in a manifest'      's|^      \&\& fail3 "the ack is never part of a manifest.*$|      \&\& :|' proxy

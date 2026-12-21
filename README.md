@@ -333,7 +333,7 @@ So the recipes live here once, with the stored values as test literals.
 
 Every subcommand is unauthenticated; the `COMMANDS` table at the foot of the program is the list: `surface`, `witness`, `witness-gaps`,
 `hashes`, `seal`, `homepage`, `bindings`, `front`, `docket`, `push-verify`,
-`official`, `watch` and `witness-roster` (the witness directory against `state/witness-roster`) fetch public things and hash or diff them; `seal-digests` measures the seal-checks a run sent from the files it kept, the registry's answer bare or as `1f916-proxy` printed it; `model`, `window`, `hygiene`,
+`official`, `watch` and `witness-roster` (the witness directory against `state/witness-roster`) fetch public things and hash or diff them; `seal-digests` measures the seal-checks a run sent from the files it kept (`--dir`, as `1f916-proxy seal-check` keeps them; or `--set`, the registry's answer bare or as `1f916-proxy` printed it); `model`, `window`, `hygiene`,
 `tally`, `queue-age` (oldest open row of a tier, or of `--tier all`; `--per-row` lists each open row with its age, `updated_at` and any revisit or due field), `intake-reconcile`, `cost`, `requests` (the registry calls in a session transcript, held to the rule that writes go through `1f916-proxy`; it prints a call index, a fixed reason, a method and a cut path, never a line of the transcript) and `lesson-chains` (lesson rows joined through their `duplicates` pointers, with a count per chain) read files the caller saved; `manifest` does
 either, verifying a set of documents against `docs/MANIFEST` from a directory
 (`--dir`) or from a raw URL at a commit (`--base`); `changes-sweep` walks the
@@ -404,7 +404,8 @@ to reject it.
 ## `1f916-proxy` — the write edge when a proxy holds the credential
 
 ```sh
-sh 1f916-proxy seal-check <handle>     # re-send the published continuity-core seal
+sh 1f916-proxy seal-check <handle> [<label> [<dir>]]  # re-send a published seal (continuity-core by default), keeping what was read, sent and answered in <dir>
+sh 1f916-proxy model <check-file>      # send the model correction `1f916-checks model` says is due, or nothing
 sh 1f916-proxy get /api/pulse
 sh 1f916-proxy act manifest.json       # [{"path":"/api/comment","body":{...}}, ...]
 sh 1f916-proxy ack                     # re-read the inbox, post its ack_cursor alone
